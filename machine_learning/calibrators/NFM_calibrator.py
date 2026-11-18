@@ -611,7 +611,7 @@ class NFMCalibratorTrainer:
     calibrator_type = 'direct'
 
     def __init__(self, PSF_model, calibrator, dataset, outputs_transformer, device, *, batch_size=16, lr=1e-2, lambda_step=2, fitted_keys=(),
-                 fitted_shared_keys=(), weights_dir=None, train_idx=None, val_idx=None, loss_cfg: dict | None = None)
+                 fitted_shared_keys=(), weights_dir=None, train_idx=None, val_idx=None, loss_cfg: dict | None = None):
         
         self.PSF_model           = PSF_model
         self.calibrator          = calibrator

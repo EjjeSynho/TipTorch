@@ -21,7 +21,9 @@ from pathlib import Path
 # Define the location of your NFM data. It can be whenever. One option is to add it to the project config file 
 MUSE_DATA_FOLDER = Path(project_settings["MUSE_data_folder"])
 
+import torch
 device = default_device
+device = torch.device("cuda:0")
 
 #%%
 # Define the paths to the raw and reduced MUSE NFM cubes. The cached data cube will be generated based on them
@@ -77,6 +79,7 @@ ob.FitPSFModel(repeat=3, max_iter=200)
 
 #%%
 model = ob.SimulateField()
+
 
 #%%
 ob.DisplaySimulation(plot_profiles=True)

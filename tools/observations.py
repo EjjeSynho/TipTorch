@@ -1,5 +1,6 @@
 #%%
 import sys, os
+import time
 import warnings
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -22,6 +23,7 @@ from dataclasses import dataclass
 from matplotlib.colors import LogNorm
 
 from data_processing.MUSE_data_utils import GetSpectrum, LoadCachedDataMUSE, detect_flickering_peaks, spectral_outlier_scores, NA_GAP_SLICES
+from data_processing.MUSE_data_utils import detect_bad_voxels, repair_binned_slices, spectral_bin_edges
 from machine_learning.calibrators.NFM_calibrator import NFMCalibrator
 from fitting.PSF_optimizer import OptimizePSFModel
 from tiptorch.PSF_models.NFM_wrapper import PSFModelNFM
@@ -68,8 +70,15 @@ class MUSEObservation:
         cache_path: None | str | Path = None,
         PSF_size:   int = 64, 
         model_type: str = 'TipTorch',
-        device: None | torch.device = default_device
+        device: None | torch.device = default_device,
+        bad_voxels: bool | dict = True
     ):
+        """
+        bad_voxels: detect the bad voxels of the cube when it is loaded (detect_bad_voxels in data_processing/MUSE_data_utils.py: junk
+        with an abnormal STAT variance, isolated spikes and dips, flickering bright pixels). They are removed from the sparse cube and get
+        zero weight in mask_full; the full cube itself is not modified. A dict overrides the detector defaults (BAD_VOXEL_DEFAULTS),
+        False switches the detection off.
+        """
         
         self.raw_path   = raw_path
         self.cube_path  = cube_path
@@ -84,7 +93,7 @@ class MUSEObservation:
         # Initialize no sources in the OB yet
         self.sources_table = None
         self.sources = None
-        self.mask_full = None # full-cube QC mask (1 = good pixel), computed by ExtractSources / _compute_mask_full
+        self.mask_full = None # full-cube QC mask (1 = good pixel), computed by ExtractSources / _compute_mask_full: bad voxels + bad source peaks
         self.N_src = 0
         
         # The number of λ slices simulated per batch for the full-spectrum simulation
@@ -94,6 +103,10 @@ class MUSEObservation:
         
         self.PSF_model = None
         self.hot_pixel_table = None
+        # Bad voxels found in the whole cube when it is loaded: None if the detection is off
+        self.bad_voxel_params = None if bad_voxels is False else (dict(bad_voxels) if isinstance(bad_voxels, dict) else {})
+        self.bad_voxel_table  = None
+        self._bright_regime   = None # voxels tested for flicker instead of isolated spikes, see _in_bright_regime()
         
         # Define the half-width of the region for spectrum extraction = ~size of the PSF core
         self.flux_core_radius = 2 # [pix]
@@ -184,6 +197,39 @@ class MUSEObservation:
         self.model_config = model_config #TODO: make config (re-)initialization more flexible
         self.valid_mask = valid_mask
 
+        # Channels [start, end) of the full cube which make up every sparse slice
+        self.bins_sparse = spectral_bin_edges(self.λ_bins, self.λ_full)[self.ids_λ_sparse]
+
+        if self.bad_voxel_params is not None:
+            self._mask_bad_voxels()
+
+
+    def _mask_bad_voxels(self, verbose: bool = True) -> None:
+        """
+        Finds the bad voxels of the full cube and removes them from the sparse cube: the sparse slices are bin averages, in which every
+        bad voxel is replaced by a local estimate from the good voxels of the same pixel (repair_binned_slices). The full cube is not
+        modified, the bad voxels get zero weight in mask_full instead (see _zero_bad_voxels).
+        """
+        start = time.time()
+        self.bad_voxel_table, info = detect_bad_voxels(
+            self.cube_full, self.cube_stat, self.valid_mask.squeeze(), device=self.device, return_info=True, **self.bad_voxel_params
+        )
+        self._bright_regime = {'row': info['bright_row'], 'mask': info['bright_mask']}
+        repaired = repair_binned_slices(self.cube_sparse, self.cube_full, self.cube_stat, self.bad_voxel_table, self.bins_sparse)
+
+        if verbose:
+            counts = self.bad_voxel_table['kind'].value_counts()
+            kinds  = ', '.join(f"{int(counts.get(kind, 0))} {kind}" for kind in ('stat', 'dip', 'spike', 'flicker'))
+            print(f"Bad voxels: {len(self.bad_voxel_table)} ({kinds}), {repaired['repaired']} sparse pixels repaired, {time.time() - start:.1f} s")
+
+
+    def _in_bright_regime(self, wavelength_id: int, y: int, x: int) -> bool:
+        """ True if the bad-voxel detection tested this voxel as a bright pixel (flicker), not for an isolated spike. """
+        if self._bright_regime is None:
+            return False
+        row = int(self._bright_regime['row'][y, x])
+        return row >= 0 and bool(self._bright_regime['mask'][row, wavelength_id])
+
 
     @property
     def cube_std(self) -> Optional[torch.Tensor]:
@@ -199,21 +245,36 @@ class MUSEObservation:
 
 
     # TODO: separete mask for the bad PSF peaks
-    def _apply_hot_pixel_mask(self, mask: torch.Tensor) -> torch.Tensor:
-        """Set automatically classified hot voxels to zero in a good-pixel mask."""
-        if self.hot_pixel_table is None or self.hot_pixel_table.empty:
-            return mask
+    def _zero_bad_voxels(self, mask: torch.Tensor) -> torch.Tensor:
+        """ Sets to zero, in a good-pixel mask of the full cube, the bad voxels found when the cube was loaded (bad_voxel_table) and the
+            automatically classified hot voxels of FilterHotPixels() (hot_pixel_table). """
+        tables = []
+        if self.bad_voxel_table is not None and not self.bad_voxel_table.empty:
+            tables.append(self.bad_voxel_table)
+        if self.hot_pixel_table is not None and not self.hot_pixel_table.empty:
+            tables.append(self.hot_pixel_table[self.hot_pixel_table["auto_mask"]])
 
-        rows = self.hot_pixel_table[self.hot_pixel_table["auto_mask"]]
-        if rows.empty:
-            return mask
+        for rows in tables:
+            if rows.empty:
+                continue
+            indices = torch.as_tensor(rows[["wavelength_index", "y", "x"]].to_numpy(dtype=np.int64, copy=True), device=mask.device)
+            mask[indices[:, 0], indices[:, 1], indices[:, 2]] = 0
 
-        indices = torch.as_tensor(
-            rows[["wavelength_index", "y", "x"]].to_numpy(dtype=np.int64, copy=True),
-            device=mask.device,
-        )
-        mask[indices[:, 0], indices[:, 1], indices[:, 2]] = 0
         return mask
+
+
+    def _detection_weights(self) -> torch.Tensor:
+        """
+        Weight of every full-resolution spectral channel in the image DetectSources() works on, cube_sparse.sum(0).
+
+        Each sparse slice is the average of the full cube over one spectral bin: a channel of a selected bin weighs
+        1 / (number of channels in the bin), the channels of all other bins do not contribute to the detection.
+        """
+        weights = np.zeros(len(self.λ_full), dtype=np.float32)
+        for start, end in self.bins_sparse:
+            weights[start:end] = 1.0 / max(end - start, 1)
+
+        return torch.from_numpy(weights)
 
 
     @torch.no_grad()
@@ -235,6 +296,7 @@ class MUSEObservation:
         spatial_radius: int = 2,
         spatial_central_fraction_threshold: float = 0.2,
         spatial_r_eff_threshold: float = 1.25,
+        detection_fraction_threshold: float = 0.5,
         protected_source_ids=None,
         filter_sources: bool = False,
         verbose: bool = False,
@@ -258,12 +320,22 @@ class MUSEObservation:
            spectral-residual image plane.
 
         Candidates are classified as ``high_confidence``, ``ordinary``,
-        ``ambiguous``, or ``protected``. High-confidence and ordinary
-        candidates have ``auto_mask=True``; ambiguous, spatially PSF-like
-        narrow features and explicitly protected sources are retained.
+        ``ambiguous``, ``protected`` or ``bright``. High-confidence and
+        ordinary candidates have ``auto_mask=True``; ambiguous, spatially
+        PSF-like narrow features and explicitly protected sources are
+        retained. ``bright`` candidates sit on pixels which the load-time
+        bad-voxel detection (``bad_voxel_table``) tested for flicker: a spike
+        it kept is the good state of a flickering pixel, so it is retained.
         Automatically classified voxels are also applied to ``mask_full`` when
         it exists and will be applied when :meth:`ExtractSources` creates it
         later.
+
+        A flagged voxel does not make its source a false detection: the peak
+        spaxel of a bright star has thousands of channels which are sharp at
+        the STAT noise level (e.g. a flickering core), so a few of them are
+        flagged. ``detection_fraction`` is the share of a candidate voxel in
+        the flux its source has in the detection image, ``cube_sparse.sum(0)``;
+        only a source whose artifacts carry most of that flux is a hot pixel.
 
         Parameters
         ----------
@@ -285,15 +357,21 @@ class MUSEObservation:
         protected_source_ids : int or sequence of int, optional
             Source IDs known to be astrophysical. Their candidates are reported
             as ``protected`` but are never automatically masked or removed.
+        detection_fraction_threshold : float
+            A source is a hot-pixel detection if its automatically classified
+            artifacts carry more than this fraction of its flux in the
+            detection image. Used by ``filter_sources``.
         filter_sources : bool
-            Remove source-table rows containing automatically classified
-            artifacts. Prefer running this before :meth:`ExtractSources`.
+            Remove source-table rows whose detection is explained by
+            automatically classified artifacts (see
+            ``detection_fraction_threshold``). Prefer running this before
+            :meth:`ExtractSources`.
 
         Returns
         -------
         pandas.DataFrame
             One row per candidate voxel, including spectral/spatial scores,
-            classification, and ``auto_mask``.
+            ``detection_fraction``, classification, and ``auto_mask``.
         """
 
         if spectral_half_window < 2:
@@ -308,6 +386,9 @@ class MUSEObservation:
         
         if variance_scale <= 0:
             raise ValueError("variance_scale must be positive.")
+
+        if detection_fraction_threshold <= 0:
+            raise ValueError("detection_fraction_threshold must be positive.")
         
         if high_z_threshold < z_threshold or high_curvature_threshold < curvature_threshold:
             raise ValueError("High-confidence thresholds cannot be lower than ordinary thresholds.")
@@ -383,6 +464,11 @@ class MUSEObservation:
         spectral_support, spectral_compactness, valid_spectral_range = scores['support'], scores['compactness'], scores['valid_range']
         valid_positions = self.valid_mask.squeeze().detach().cpu().bool()[y_ids, x_ids]
 
+        # Flux of every position in the detection image and the weights of the full-cube channels in it
+        sparse_device     = self.cube_sparse.device
+        detection_flux    = torch.nan_to_num(self.cube_sparse[:, y_ids.to(sparse_device), x_ids.to(sparse_device)]).sum(dim=0).cpu()
+        detection_weights = self._detection_weights()
+
         candidate_mask = (
             (z_residual > z_threshold)
             & (curvature_z > curvature_threshold)
@@ -393,7 +479,8 @@ class MUSEObservation:
 
         columns = [
             "source_id", "x", "y", "wavelength_index", "wavelength_nm", "residual", "z_residual", "z_curvature", "spectral_support",
-            "spectral_compactness", "spatial_central_fraction", "spatial_r_eff", "spatial_compact", "classification", "auto_mask",
+            "spectral_compactness", "spatial_central_fraction", "spatial_r_eff", "spatial_compact", "detection_fraction",
+            "classification", "auto_mask",
         ]
         rows = []
         
@@ -458,6 +545,11 @@ class MUSEObservation:
             if source_id in protected_source_ids:
                 classification = "protected"
                 auto_mask = False
+
+            elif self._in_bright_regime(wavelength_id, y, x):
+                # Bright pixels are tested when the cube is loaded: a spike which that test kept is the good state of a flickering pixel
+                classification = "bright"
+                auto_mask = False
                 
             elif high_confidence:
                 classification = "high_confidence"
@@ -476,6 +568,12 @@ class MUSEObservation:
                 float(self.λ_full[wavelength_id])
                 if self.λ_full is not None else np.nan
             )
+            # Share of this voxel in the detection-image flux of its position (undefined where that flux is not positive)
+            position_flux = float(detection_flux[position_id])
+            detection_fraction = (
+                float(detection_weights[wavelength_id] * residual[position_id, wavelength_id]) / position_flux
+                if position_flux > 0 else np.nan
+            )
             rows.append({
                 "source_id": source_id,
                 "x": x,
@@ -490,6 +588,7 @@ class MUSEObservation:
                 "spatial_central_fraction": central_fraction,
                 "spatial_r_eff": spatial_r_eff,
                 "spatial_compact": spatial_compact,
+                "detection_fraction": detection_fraction,
                 "classification": classification,
                 "auto_mask": auto_mask,
             })
@@ -502,17 +601,19 @@ class MUSEObservation:
             self.hot_pixel_table.reset_index(drop=True, inplace=True)
 
         if hasattr(self, "mask_full") and self.mask_full is not None:
-            self._apply_hot_pixel_mask(self.mask_full)
+            self._zero_bad_voxels(self.mask_full)
 
+        removed_ids = []
         if filter_sources and not self.hot_pixel_table.empty:
-            source_ids = (
-                self.hot_pixel_table.loc[self.hot_pixel_table["auto_mask"], "source_id"]
-                .drop_duplicates()
-                .astype(int)
-                .tolist()
+            # A source is removed only if its artifacts explain its detection, not as soon as it contains one flagged voxel
+            artifact_fraction = (
+                self.hot_pixel_table[self.hot_pixel_table["auto_mask"]]
+                .groupby("source_id")["detection_fraction"]
+                .sum()
             )
-            if source_ids:
-                self.DeleteSources(source_ids)
+            removed_ids = artifact_fraction.index[artifact_fraction > detection_fraction_threshold].astype(int).tolist()
+            if removed_ids:
+                self.DeleteSources(removed_ids)
 
         if verbose:
             counts = self.hot_pixel_table["classification"].value_counts()
@@ -521,8 +622,11 @@ class MUSEObservation:
                 f"({int(counts.get('high_confidence', 0))} high-confidence, "
                 f"{int(counts.get('ordinary', 0))} ordinary, "
                 f"{int(counts.get('ambiguous', 0))} ambiguous, "
-                f"{int(counts.get('protected', 0))} protected)."
+                f"{int(counts.get('protected', 0))} protected, "
+                f"{int(counts.get('bright', 0))} bright)."
             )
+            if filter_sources:
+                print(f"Sources removed as hot-pixel detections: {removed_ids if removed_ids else 'none'}.")
 
         return self.hot_pixel_table.copy()
 
@@ -757,8 +861,13 @@ class MUSEObservation:
         )
         
         # Hot pixels are sometimes detected as sources. Filter them out
-        if filter_hot_pixels:
+        if filter_hot_pixels and len(self.sources_table) > 0:
             _ = self.FilterHotPixels(filter_sources=True, verbose=verbose)
+            if len(self.sources_table) == 0:
+                warnings.warn("All detected sources were removed as hot pixels: check hot_pixel_table or use filter_hot_pixels=False.")
+
+        elif len(self.sources_table) == 0:
+            warnings.warn("No sources detected: lower nsigma / threshold or add the sources with AddSources().")
         # Detection replaces the raw table, so any previously extracted sources become stale.
         self._invalidate_sources_state("DetectSources() replaced the raw sources_table")
 
@@ -882,8 +991,9 @@ class MUSEObservation:
 
 
     def _compute_mask_full(self) -> torch.Tensor:
-        ''' Full-cube QC mask of the extracted sources (0 means a bad pixel, 1 means a good pixel): over-/under-exposed and
-            flickering source peaks, the Na gap and the detected hot pixels. Requires the extracted sources. '''
+        ''' Full-cube QC mask (0 means a bad pixel, 1 means a good pixel): over-/under-exposed and flickering peaks of the extracted
+            sources and the Na gap at them, the bad voxels found in the whole cube when it was loaded and the detected hot pixels.
+            Requires the extracted sources. '''
         if self.sources is None:
             raise ValueError("Sources must be extracted before computing the mask: run ExtractSources() first.")
 
@@ -891,7 +1001,7 @@ class MUSEObservation:
         bad_regions = anomaly_mask | overexposure_mask | low_SNR_mask | Na_mask
 
         self.mask_full = (~self._mask_bad_peaks(bad_regions)).float()
-        self._apply_hot_pixel_mask(self.mask_full)
+        self._zero_bad_voxels(self.mask_full)
         return self.mask_full
 
 
@@ -1528,11 +1638,12 @@ class MUSEObservation:
             
             if disentangle_spectra:
                 # Exposure-quality failures retain the existing soft weight of
-                # 0.5, while confidently detected hot pixels are fully excluded.
+                # 0.5, while the bad voxels found when the cube was loaded and the
+                # confidently detected hot pixels are fully excluded.
                 if getattr(self, 'mask_full', None) is None:
                     self._compute_mask_full()
                 pixel_weights_full = self.mask_full.clip(0.5) * self.valid_mask.cpu()
-                self._apply_hot_pixel_mask(pixel_weights_full)
+                self._zero_bad_voxels(pixel_weights_full)
 
                 # This function simulates raw PSFs per λ-batch and disentangles in one go, so no need to simulate field here
                 I_sim_full, fluxes_full, bg_full = self.disentangle_flux_batched(
@@ -1766,6 +1877,9 @@ class MUSEObservation:
         }
         
         src_table = self.sources_table if self.sources is None else self.sources.table
+        if len(src_table) == 0:
+            warnings.warn("The sources table is empty: the field is displayed without sources.")
+
         DisplaySpectralCube(
             self.cube_sparse,
             sources      = src_table,
@@ -1774,7 +1888,7 @@ class MUSEObservation:
             show_ids     = True,
             cmap         = cmap,
             vmin         = 10,
-            vmax         = src_table['peak_value'].max() * 0.85,
+            vmax         = src_table['peak_value'].max() * 0.85 if len(src_table) > 0 else None, # None: set from the data
             figsize      = (8, 8),
             **color_kwargs
         )
@@ -2698,7 +2812,7 @@ class MUSEObservation:
                     setattr(self, attr, None)
         
         # Delete CPU tensors (to free RAM)
-        cpu_attrs = ['cube_full', 'cube_stat', 'canvas_full', 'simulated_full', 'residue_full', 'λ_full', 'flux_λ_norm']
+        cpu_attrs = ['cube_full', 'cube_stat', 'mask_full', 'canvas_full', 'simulated_full', 'residue_full', 'λ_full', 'flux_λ_norm']
         for attr in cpu_attrs:
             if hasattr(self, attr) and getattr(self, attr) is not None:
                 tensor = getattr(self, attr)
@@ -2708,6 +2822,8 @@ class MUSEObservation:
                 del tensor
                 setattr(self, attr, None)
         
+        self.bad_voxel_table, self._bright_regime = None, None
+
         # Delete source data tensors
         if hasattr(self, 'sources') and self.sources is not None:
             for attr in ['spectra_sparse', 'spectra_full', 'spectra_res_sparse', 'spectra_res_full', 'imgs_sparse']:

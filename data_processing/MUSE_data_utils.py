@@ -783,6 +783,18 @@ def GetSpectrum(data, point, radius=1, mask_type='square', debug_show_ROI=False)
 # ----------------------------------------------------------------------------------------------------------------------------------------------
 NA_GAP_SLICES = (824, 1041) # full-spectrum slice indices [start, end) of the Na-notch filter region of MUSE NFM cubes
 
+# Defaults of detect_bad_voxels(), the field-wide bad-voxel mask of MUSE NFM cubes
+BAD_VOXEL_DEFAULTS = {
+    'stat_ratio':       10.0, # stage 1:  STAT sigma above this multiple of the normal sigma (channel median or local 5x5 median, the larger)
+    'z_threshold':       8.0, # stage 2a: significance of a spatially and spectrally isolated delta (and of a spike on a bright pixel)
+    'flicker_min_flux': 150., # stage 2b: flux level [DATA units] above which a pixel is tested for flicker
+    'flicker_drop':      0.3, # stage 2b: relative drop of the pixel / neighbours ratio below its upper envelope
+    'flicker_z':         5.0, # stage 2b: significance of the corresponding flux deficit
+    'flicker_quantile':  0.9, # stage 2b: quantile which defines the upper envelope ...
+    'flicker_window':     50, # ... and the half-width of its running window [channels]
+    'block_size':         96, # channels processed at once
+}
+
 
 def heal_and_smooth_spectrum(data, gap=NA_GAP_SLICES, pool_kernel=16, smooth_kernel=10):
     """
@@ -1147,6 +1159,380 @@ def peak_variability_excess(cube_binned, std_binned, n_slices, center=None, sear
     cv_ring = np.median(np.stack([cv[np.arange(N_bins), iy + dy, ix + dx] for dy in (-1, 0, 1) for dx in (-1, 0, 1) if (dy, dx) != (0, 0)], -1), -1)
 
     return {'cv_peak': cv_peak, 'cv_ring': cv_ring, 'excess': cv_peak / cv_ring.clip(1e-12), 'peak_y': iy, 'peak_x': ix}
+
+
+
+def _nanmedian_exact(x, min_count=1):
+    """ NaN-aware median over the last dimension. Unlike torch.nanmedian, it averages the two middle values of an even sample.
+        NaN where fewer than `min_count` values are finite. """
+    finite = torch.isfinite(x)
+    n = finite.sum(dim=-1)
+    ordered = torch.where(finite, x, torch.full_like(x, float('inf'))).sort(dim=-1).values
+    lower = ordered.gather(-1, ((n - 1).clamp_min(0) // 2).unsqueeze(-1)).squeeze(-1)
+    upper = ordered.gather(-1, (n // 2).clamp_max(x.shape[-1] - 1).unsqueeze(-1)).squeeze(-1)
+    return torch.where(n >= max(min_count, 1), 0.5 * (lower + upper), torch.full_like(lower, float('nan')))
+
+
+def _robust_sigma(x):
+    """ [C, ...] -> [C]: 1.4826 x the median absolute deviation over the trailing dimensions, NaN-aware. """
+    flat = x.reshape(x.shape[0], -1)
+    return 1.4826 * (flat - flat.nanmedian(dim=1).values[:, None]).abs().nanmedian(dim=1).values
+
+
+def _spatial_offsets(radius, device):
+    """ (dy, dx) of the spatial neighbours within `radius`, the pixel itself excluded: two [(2r+1)^2 - 1] tensors. """
+    r = torch.arange(-radius, radius + 1, device=device)
+    dy, dx = torch.meshgrid(r, r, indexing='ij')
+    keep = (dy != 0) | (dx != 0)
+    return dy[keep], dx[keep]
+
+
+def _neighbours(x, radius=1):
+    """ [C, H, W] -> [C, H, W, (2r+1)^2 - 1]: the spatial neighbours of every pixel (NaN outside the image). """
+    H, W = x.shape[-2:]
+    padded = F.pad(x, (radius,) * 4, value=float('nan'))
+    dy, dx = _spatial_offsets(radius, 'cpu')
+    return torch.stack([padded[:, radius+a : radius+a+H, radius+b : radius+b+W] for a, b in zip(dy.tolist(), dx.tolist())], dim=-1)
+
+
+def _neighbours_at(x, c, y, x_, radius=1):
+    """ The spatial neighbours of the voxels (c, y, x_) of a [C, H, W] block only: [N, (2r+1)^2 - 1], NaN outside the image. """
+    dy, dx = _spatial_offsets(radius, x.device)
+    padded = F.pad(x, (radius,) * 4, value=float('nan'))
+    return padded[c[:, None], y[:, None] + radius + dy[None], x_[:, None] + radius + dx[None]]
+
+
+def _running_quantile(x, half_window, q, rows=128):
+    """ [N, L] -> [N, L]: NaN-aware quantile `q` in a running window of +-half_window samples along the last dimension. """
+    windows = F.pad(x[:, None], (half_window, half_window), value=float('nan'))[:, 0].unfold(1, 2 * half_window + 1, 1)
+    out = torch.empty_like(x)
+    for i in range(0, x.shape[0], rows):
+        out[i:i+rows] = torch.nanquantile(windows[i:i+rows], q, dim=-1)
+    return out
+
+
+def detect_bad_voxels(cube, variance, valid_mask=None, device=None, return_info=False, **params):
+    """
+    Field-wide mask of the bad voxels of a MUSE NFM cube. It needs neither a source list nor a DQ extension (the pipeline cubes have none).
+
+    Stage 1, STAT: the STAT sigma of a voxel exceeds `stat_ratio` x its normal value, the larger of the median sigma of the channel and
+    of the median sigma of the 5x5 spatial neighbours (the latter keeps the shot noise of bright sources from being flagged). These voxels
+    are treated as missing in stage 2.
+
+    Stage 2a, DATA, faint pixels: a delta in the spectrum which the neighbours do not have. The spectral delta is a robust second difference,
+    d = v[k] - median(v[k-5 .. k-2], v[k+2 .. k+5]) (the adjacent channels are left out: artifacts are up to 3 channels wide);
+    e = d - median of d over the 8 neighbours removes what the neighbours share (sky-line residuals, the lines of a source); z = e / noise
+    (see below). A 'dip' has z < -z_threshold, a 'spike' z > z_threshold and at most 4 deviating channels within +-8 (spectrally
+    isolated); in both cases at most 2 of the 8 neighbours may share the delta, so that a narrow line of a point source survives.
+
+    Stage 2b, DATA, bright pixels: flicker. Where the upper envelope of the pixel's flux (running `flicker_quantile` over +-`flicker_window`
+    channels) exceeds `flicker_min_flux`, the pixel is compared with its adjacent pixels instead: q = v / median of the 8 neighbours. A genuine
+    spectral feature scales all of them together and leaves q unchanged. The reference is the upper envelope of q (the depressed state is
+    the bad one, even where it is the majority): 'flicker' has q < (1 - flicker_drop) x envelope with a flux deficit above flicker_z x noise,
+    a 'spike' is the mirror case (z_threshold, spectrally isolated). Stage 2a does not apply to these voxels.
+
+    Noise. The STAT sigma is right for the photon noise of sources but about 2x too low in the sky (measured: scatter / STAT = 1.0-1.2 on
+    source pixels of 60-800 flux units, 1.9-2.5 in the sky). Stage 2a scales the empirical noise of the channel (robust scatter over the
+    field) with the STAT sigma of the 5x5 neighbours of the candidate relative to the channel median: right where the background is
+    noisier, cautious on sources; the candidate's own STAT sigma is not used, as it contains the photon noise of the spike itself.
+    Stage 2b, where the photon noise dominates, adds the excess of the STAT variance over the sky one to the empirical sky variance, plus
+    2 % of the flux.
+
+    Args:
+        cube, variance (Tensor or ndarray): [N_wvl, H, W] DATA and STAT (variance) cubes; missing voxels have variance <= 0 or NaN.
+        valid_mask (optional): [H, W] (or [1, H, W]), non-zero inside the field.
+        device: where the blocks are processed (default: the device of the cube).
+        return_info (bool): also return a dict of diagnostics, see below.
+        **params: overrides of BAD_VOXEL_DEFAULTS.
+
+    Returns:
+        DataFrame, one row per bad voxel: wavelength_index, y, x, value, kind ('stat' | 'dip' | 'spike' | 'flicker'), score (the sigma ratio
+        for 'stat', z for 'dip' and 'spike', q / envelope for 'flicker').
+        If return_info: also {'bright_row': [H, W] long, row of the spaxel in 'bright_mask' or -1; 'bright_mask': [N_bright, N_wvl] bool, the
+        voxels handled by stage 2b; 'noise_ratio': [N_wvl] empirical / STAT noise of the sky; 'skipped': [N_wvl] bool, channels left out of
+        stage 2}.
+    """
+    unknown = set(params) - set(BAD_VOXEL_DEFAULTS)
+    if unknown:
+        raise TypeError(f"Unknown parameters of detect_bad_voxels: {sorted(unknown)}")
+    p = {**BAD_VOXEL_DEFAULTS, **params}
+
+    SHARED_Z, MAX_SHARED = 3.0, 2       # a neighbour (or another channel) deviates beyond SHARED_Z sigma; neighbours allowed to share a delta
+    HALF_SUPPORT, MAX_SUPPORT = 8, 4    # spectral isolation of a spike: deviating channels within +-HALF_SUPPORT
+    EDGE = 3                            # channels left out next to dead channels and to the ends of the cube
+    BASELINE = (-5, -4, -3, -2, 2, 3, 4, 5) # channels, relative to a voxel, which give the baseline of its spectral delta
+    VARIANCE_D = 1 + 0.5 * np.pi / 8    # variance of d relative to that of a voxel: the median of the 8 baseline samples adds to it
+    RELATIVE_NOISE = 0.02               # noise floor of bright pixels, as a fraction of their flux
+    nan, halo = float('nan'), HALF_SUPPORT + max(BASELINE)
+
+    cube, variance = torch.as_tensor(cube), torch.as_tensor(variance)
+    N, H, W = cube.shape
+    device = cube.device if device is None else torch.device(device)
+    valid_cpu = torch.ones(H, W, dtype=torch.bool) if valid_mask is None else (torch.as_tensor(valid_mask).reshape(H, W) > 0).cpu()
+    valid, n_valid = valid_cpu.to(device), valid_cpu.sum().clamp_min(1).item()
+
+    def load(channels, ys=None, xs=None):
+        """ DATA and STAT sigma of a block (or of selected spaxels), missing voxels as NaN. """
+        v, s = cube[channels], variance[channels]
+        if ys is not None:
+            v, s = v[:, ys, xs], s[:, ys, xs]
+        v, s = v.to(device=device, dtype=torch.float32), s.to(device=device, dtype=torch.float32)
+        missing = ~(s > 0) | ~torch.isfinite(v)
+        return v.masked_fill(missing, nan), s.clamp_min(0).sqrt().masked_fill(missing, nan)
+
+    sky_sigma   = torch.full((N,), nan, device=device)             # empirical noise of a sky voxel, per channel
+    sky_stat    = torch.full((N,), nan, device=device)             # STAT sigma of a sky voxel, per channel
+    skipped     = torch.ones(N, dtype=torch.bool, device=device)   # channels left out of stage 2
+    n_bright    = torch.zeros(H, W, dtype=torch.long, device=device)
+    found       = {'stat': [], 'dip': [], 'spike': [], 'flicker': [], 'bright spike': []}
+
+    # ---------------------------------------------------------- Stages 1 and 2a: blocks of channels with a spectral halo
+    for k0 in range(0, N, int(p['block_size'])):
+        a, b = max(0, k0 - halo), min(N, k0 + int(p['block_size']) + halo)
+        i0, i1 = k0 - a, min(k0 + int(p['block_size']), N) - a      # channels of the block itself, the rest is the halo
+        v, s = load(slice(a, b))
+        v[:, ~valid], s[:, ~valid] = nan, nan
+        C, channels = v.shape[0], torch.arange(a, b, device=device)
+
+        dead = torch.isfinite(v).reshape(C, -1).sum(dim=1) < 0.5 * n_valid
+        skip = (F.max_pool1d(dead.float()[None, None], 2 * EDGE + 1, 1, EDGE)[0, 0] > 0) | (channels < EDGE) | (channels >= N - EDGE)
+
+        # Stage 1: the local reference is only needed where the sigma exceeds the threshold relative to the channel
+        s_channel = s.reshape(C, -1).nanmedian(dim=1).values
+        c, y, x = torch.nonzero(s > p['stat_ratio'] * s_channel[:, None, None], as_tuple=True)
+        if len(c):
+            s_local = _nanmedian_exact(_neighbours_at(s, c, y, x, radius=2))
+            ratio = s[c, y, x] / torch.maximum(s_channel[c], torch.nan_to_num(s_local, nan=0.0))
+            hit = ratio > p['stat_ratio']
+            c, y, x, ratio = c[hit], y[hit], x[hit], ratio[hit]
+            core = (c >= i0) & (c < i1)
+            found['stat'].append((c[core] + a, y[core], x[core], v[c, y, x][core], ratio[core]))
+            v[c, y, x], s[c, y, x] = nan, nan
+
+        n_bright += (v[i0:i1] >= p['flicker_min_flux']).sum(dim=0)
+
+        # Stage 2a: spectral delta, then what is left of it after the neighbours' delta is removed
+        reach  = max(BASELINE)
+        padded = F.pad(v, (0, 0, 0, 0, reach, reach), value=nan)
+        d = v - _nanmedian_exact(torch.stack([padded[reach+o : reach+o+C] for o in BASELINE], dim=-1), min_count=5)
+        del padded
+        e = d - _nanmedian_exact(_neighbours(d), min_count=5)
+        sigma_e, sigma_d = _robust_sigma(e), _robust_sigma(d)
+        skip |= ~(sigma_e > 0) | ~(sigma_d > 0) | ~(s_channel > 0)
+
+        sky_sigma[a+i0:a+i1], sky_stat[a+i0:a+i1], skipped[a+i0:a+i1] = (sigma_d / VARIANCE_D**0.5)[i0:i1], s_channel[i0:i1], skip[i0:i1]
+
+        # Significance of the delta of every voxel with its own STAT sigma: used for the neighbours and the other channels of a candidate
+        z_d = d / torch.maximum(sigma_d[:, None, None], (sigma_d / s_channel)[:, None, None] * torch.nan_to_num(s, nan=0.0))
+
+        candidates = e.abs() > p['z_threshold'] * sigma_e[:, None, None]
+        candidates[:i0], candidates[i1:] = False, False
+        candidates[skip] = False
+        c, y, x = torch.nonzero(candidates, as_tuple=True)
+        if len(c):
+            # Noise of the candidate from the STAT sigma of its neighbours: its own one contains the photon noise of the spike itself
+            s_local = _nanmedian_exact(_neighbours_at(s, c, y, x, radius=2))
+            z = e[c, y, x] / torch.maximum(sigma_e[c], sigma_e[c] / s_channel[c] * torch.nan_to_num(s_local, nan=0.0))
+            sign = torch.sign(z)
+
+            # Spatial isolation: at most MAX_SHARED neighbours have the same delta, and the remaining ones do not have it on average
+            shared = torch.nan_to_num(_neighbours_at(z_d, c, y, x) * sign[:, None], nan=0.0).sort(dim=1, descending=True).values
+            rest = shared[:, MAX_SHARED:]
+            isolated = ((shared > SHARED_Z).sum(dim=1) <= MAX_SHARED) & (rest.mean(dim=1) * rest.shape[1]**0.5 <= SHARED_Z)
+
+            # Spectral isolation: deviating channels of the same spaxel within +-HALF_SUPPORT
+            offsets = c[:, None] + torch.arange(-HALF_SUPPORT, HALF_SUPPORT + 1, device=device)[None]
+            deviating = torch.nan_to_num(z_d[offsets.clamp(0, C - 1), y[:, None], x[:, None]], nan=0.0).abs() > SHARED_Z
+            support = (deviating & (offsets >= 0) & (offsets < C)).sum(dim=1)
+
+            for kind, sel in (('dip', (z < -p['z_threshold']) & isolated), ('spike', (z > p['z_threshold']) & isolated & (support <= MAX_SUPPORT))):
+                found[kind].append((c[sel] + a, y[sel], x[sel], v[c, y, x][sel], z[sel]))
+
+        del v, s, d, e, z_d, candidates
+
+    def collect(kind):
+        """ (k, y, x, value, score) of the voxels of a kind, on CPU. """
+        if not found[kind]:
+            return tuple(torch.empty(0, dtype=t) for t in (torch.long, torch.long, torch.long, torch.float32, torch.float32))
+        return tuple(torch.cat([part[i] for part in found[kind]]).cpu() for i in range(5))
+
+    # ---------------------------------------------------------- Stage 2b: the spaxels which reach the flicker level
+    stat = collect('stat')
+    stat_channels = {}                                           # spaxel -> its stage-1 channels, which are missing data here too
+    for k, sid in zip(stat[0].tolist(), (stat[1] * W + stat[2]).tolist()):
+        stat_channels.setdefault(sid, []).append(k)
+
+    # A spaxel can only reach the level if several of its channels do
+    bright_y, bright_x = torch.nonzero((n_bright >= 3).cpu(), as_tuple=True)
+    bright_row  = torch.full((H, W), -1, dtype=torch.long)
+    bright_mask = []
+    dy, dx = (o.cpu() for o in _spatial_offsets(1, 'cpu'))
+    every = slice(None)
+
+    for j in range(0, len(bright_y), 128):
+        ys, xs = bright_y[j:j+128], bright_x[j:j+128]
+        n = len(ys)
+        # The spaxels and their 8 neighbours: [n, 9, N], the spaxel itself first
+        Y, X = torch.cat([ys[:, None], ys[:, None] + dy[None]], dim=1), torch.cat([xs[:, None], xs[:, None] + dx[None]], dim=1)
+        inside = (Y >= 0) & (Y < H) & (X >= 0) & (X < W)
+        Y, X = Y.clamp(0, H - 1), X.clamp(0, W - 1)
+        v, s = load(every, Y.reshape(-1), X.reshape(-1))
+        v, s = v.T.reshape(n, 9, N), s.T.reshape(n, 9, N)
+        outside = ~(inside & valid_cpu[Y, X]).to(device)
+        v[outside], s[outside] = nan, nan
+        for row, col in torch.nonzero(inside, as_tuple=False).tolist():
+            flagged = stat_channels.get(int(Y[row, col]) * W + int(X[row, col]))
+            if flagged:
+                v[row, col, flagged], s[row, col, flagged] = nan, nan
+
+        ring   = _nanmedian_exact(v[:, 1:].permute(0, 2, 1), min_count=5)            # [n, N]
+        s_ring = _nanmedian_exact(s[:, 1:].permute(0, 2, 1), min_count=5)
+        v, s = v[:, 0], s[:, 0]
+
+        level  = _running_quantile(v, int(p['flicker_window']), p['flicker_quantile'])
+        bright = (level >= p['flicker_min_flux']) & ~skipped[None]
+        # The ratio is only meaningful where the neighbours carry a clear signal themselves
+        q = torch.where(ring > 0.05 * p['flicker_min_flux'], v / ring, torch.full_like(v, nan))
+        envelope = _running_quantile(q, int(p['flicker_window']), p['flicker_quantile'])
+        expected = envelope * ring
+
+        def voxel_noise(s_voxel, flux):
+            return torch.sqrt(sky_sigma[None]**2 + (torch.nan_to_num(s_voxel, nan=0.0)**2 - sky_stat[None]**2).clamp_min(0) + (RELATIVE_NOISE * flux)**2)
+
+        # Noise of the difference between the pixel and what its neighbours predict: the voxel (at the larger of its own STAT sigma and
+        # that of the neighbours, as a depressed voxel has a lower one) and the median of the neighbours, scaled by the envelope. On the
+        # slope of a PSF the neighbours differ so much that their median is set by the two middle ones: half the variance of one of them
+        noise = torch.sqrt(voxel_noise(torch.maximum(torch.nan_to_num(s, nan=0.0), torch.nan_to_num(s_ring, nan=0.0)), expected)**2
+                           + 0.5 * (envelope * voxel_noise(s_ring, ring))**2)
+
+        flicker = bright & (q < (1 - p['flicker_drop']) * envelope) & (expected - v > p['flicker_z'] * noise)
+        above   = bright & (q > (1 + p['flicker_drop']) * envelope) & (v - expected > p['z_threshold'] * noise)
+        support = F.avg_pool1d(above.float()[:, None], 2 * HALF_SUPPORT + 1, 1, HALF_SUPPORT, count_include_pad=True)[:, 0] * (2 * HALF_SUPPORT + 1)
+        spike   = above & (support <= MAX_SUPPORT + 0.5)
+
+        for kind, sel, score in (('flicker', flicker, q / envelope), ('bright spike', spike, (v - expected) / noise)):
+            row, k = torch.nonzero(sel, as_tuple=True)
+            found[kind].append((k, ys.to(device)[row], xs.to(device)[row], v[row, k], score[row, k]))
+
+        has_bright = bright.any(dim=1).cpu()
+        bright_row[ys[has_bright], xs[has_bright]] = sum(len(m) for m in bright_mask) + torch.arange(int(has_bright.sum()))
+        bright_mask.append(bright.cpu()[has_bright])
+
+    bright_mask = torch.cat(bright_mask) if bright_mask else torch.zeros(0, N, dtype=torch.bool)
+
+    # ---------------------------------------------------------- Table. Stage 2a does not apply to the voxels of stage 2b
+    rows = []
+    for kind in ('stat', 'dip', 'spike', 'flicker', 'bright spike'):
+        k, y, x, value, score = collect(kind)
+        if kind in ('dip', 'spike') and len(k) and len(bright_mask):
+            row = bright_row[y, x]
+            keep = ~((row >= 0) & bright_mask[row.clamp_min(0), k])
+            k, y, x, value, score = (t[keep] for t in (k, y, x, value, score))
+        rows.append(pd.DataFrame({
+            'wavelength_index': k.numpy(), 'y': y.numpy(), 'x': x.numpy(), 'value': value.numpy(), 'kind': kind.split()[-1], 'score': score.numpy()
+        }))
+
+    table = pd.concat(rows, ignore_index=True).drop_duplicates(['wavelength_index', 'y', 'x'])
+    table = table.sort_values(['wavelength_index', 'y', 'x'], ignore_index=True)
+
+    if return_info:
+        return table, {'bright_row': bright_row, 'bright_mask': bright_mask, 'noise_ratio': (sky_sigma / sky_stat).cpu(), 'skipped': skipped.cpu()}
+    return table
+
+
+def spectral_bin_edges(λ_bins, λ_full):
+    """
+    Channel ranges [start, end) of the full-resolution cube summed into the slices of the binned cube (the cache read by LoadCachedDataMUSE):
+    the bin edges snapped to the closest channel, as GetSpectralCubeAndHeaderData does, without the bin of the Na-notch filter.
+
+    Args:
+        λ_bins: wavelengths of the bin edges ('wvl bins' of the cache).
+        λ_full: wavelengths of the channels of the full cube (uniform grid), same units.
+
+    Returns:
+        int ndarray [N_bins, 2].
+    """
+    λ_bins, λ_full = np.asarray(λ_bins, dtype=float).ravel(), np.asarray(λ_full, dtype=float)
+    ids = np.clip(np.rint((λ_bins - λ_full[0]) / (λ_full[1] - λ_full[0])), 0, len(λ_full) - 1).astype(int)
+    in_cube = ~((λ_bins[:-1] < 589) & (λ_bins[1:] > 589))   # the bin of the Na notch (589 nm) is not in the binned cube
+    return np.stack([ids[:-1], ids[1:]], axis=1)[in_cube]
+
+
+def repair_binned_slices(binned, cube, variance, table, edges, tolerance=1e-4, reach=24):
+    """
+    Remove bad voxels from spectrally binned slices, in place.
+
+    A slice is a multiple of the sum of the cube over its bin, missing voxels counting as zeros. In every (slice, pixel) which contains bad
+    voxels, each of them is replaced by a local estimate, the Gaussian-weighted mean of the good voxels of the same pixel in the nearby
+    channels (the mean of the good voxels of the bin where there are none nearby), and the sum is taken again. A local estimate is needed
+    because the bad channels of a flickering pixel are not spread evenly over a bin while the spectrum has a slope. All other pixels are
+    left as they are.
+
+    Args:
+        binned (Tensor): [N_slices, H, W], modified in place.
+        cube, variance (Tensor): [N_wvl, H, W] full cube and its variance (missing voxels: variance <= 0).
+        table (DataFrame): the bad voxels, columns wavelength_index, y, x (see detect_bad_voxels).
+        edges: [N_slices, 2] channel ranges [start, end) of the slices (see spectral_bin_edges).
+        tolerance (float): a slice which deviates from scale x bin sum by more than this fraction of its maximum is not repaired.
+        reach (int): half-width [channels] of the window of the local estimate; the Gaussian weights have sigma = reach / 3.
+
+    Returns:
+        dict: 'repaired' (pixels changed), 'no_good_voxels' (pixels left as they are because no good voxel remains in the bin),
+        'skipped_slices' (indices of the slices which are not a multiple of the bin sum).
+    """
+    summary = {'repaired': 0, 'no_good_voxels': 0, 'skipped_slices': []}
+    if table is None or len(table) == 0:
+        return summary
+
+    N, W = cube.shape[0], cube.shape[-1]
+    k, pixel = table['wavelength_index'].to_numpy(), table['y'].to_numpy() * W + table['x'].to_numpy()
+    kernel = torch.exp(-0.5 * (torch.arange(-reach, reach + 1, dtype=torch.float64) / (reach / 3))**2)[None, None]
+
+    for i, (a, b) in enumerate(np.asarray(edges, dtype=int)):
+        in_bin = (k >= a) & (k < b)
+        if not in_bin.any():
+            continue
+
+        bin_sum = torch.nan_to_num(cube[a:b]).sum(dim=0, dtype=torch.float64).to(binned.device)
+        reference = binned[i].to(torch.float64)
+        scale = (reference * bin_sum).sum() / bin_sum.square().sum()
+        if not bool((reference - scale * bin_sum).abs().max() <= tolerance * reference.abs().max()):
+            summary['skipped_slices'].append(i)
+            continue
+
+        # Spectra of the affected pixels over the bin and `reach` channels on both sides: [N_pixels, N_channels]
+        pixels = np.unique(pixel[in_bin])
+        ys, xs = torch.as_tensor(pixels // W), torch.as_tensor(pixels % W)
+        lo, hi = max(a - reach, 0), min(b + reach, N)
+        spectra = torch.nan_to_num(cube[lo:hi, ys, xs]).to(torch.float64).T
+        good    = (variance[lo:hi, ys, xs] > 0).T.clone()
+        nearby  = (k >= lo) & (k < hi) & np.isin(pixel, pixels)
+        bad     = torch.zeros_like(good)
+        bad[torch.as_tensor(np.searchsorted(pixels, pixel[nearby])), torch.as_tensor(k[nearby] - lo)] = True
+        good   &= ~bad
+
+        # Local estimate at every channel: normalized convolution of the good voxels along the spectrum
+        weight   = F.conv1d(good.to(torch.float64)[:, None], kernel, padding=reach)[:, 0]
+        estimate = F.conv1d((spectra * good)[:, None], kernel, padding=reach)[:, 0] / weight.clamp_min(1e-12)
+
+        in_slice = slice(a - lo, b - lo)
+        spectra, good, bad, weight, estimate = (t[:, in_slice] for t in (spectra, good, bad, weight, estimate))
+        n_good   = good.sum(dim=1)
+        bin_mean = (spectra * good).sum(dim=1) / n_good.clamp_min(1)
+        estimate = torch.where(weight > 1e-6, estimate, bin_mean[:, None].expand_as(estimate))
+
+        repaired = scale.cpu() * ((spectra * good).sum(dim=1) + (estimate * bad).sum(dim=1))
+        has_good = n_good > 0
+        binned[i, ys[has_good], xs[has_good]] = repaired[has_good].to(device=binned.device, dtype=binned.dtype)
+
+        summary['repaired'] += int(has_good.sum())
+        summary['no_good_voxels'] += int((~has_good).sum())
+
+    if summary['skipped_slices']:
+        import warnings
+        warnings.warn(f"Binned slices {summary['skipped_slices']} are not a multiple of the sum of the cube over their bin: bad voxels not removed there.")
+
+    return summary
 
 
 

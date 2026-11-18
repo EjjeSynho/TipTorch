@@ -26,13 +26,15 @@ RAW_FOLDER   = data_folder / "raw_data"
 CUBES_FOLDER = data_folder / "reduced_cubes"
 CACHE_FOLDER = data_folder / "cached_cubes"
 
+default_device = torch.device("cuda:0")
+
 #%%
 files_matches, _ = MatchRawWithCubes(RAW_FOLDER, CUBES_FOLDER, verbose=False)
 
-# reduced_cube = "DATACUBEFINALexpcombine_20200224T050448_7388e773.fits"
+reduced_cube = "DATACUBEFINALexpcombine_20200224T050448_7388e773.fits"
 # reduced_cube = "ADP.2019-05-30T08-10-58.821.fits" # meh
 # reduced_cube = "ADP.2021-05-19T05-26-01.345.fits" # meh
-reduced_cube = "ADP.2021-05-19T05-26-01.337.fits"
+# reduced_cube = "ADP.2021-05-19T05-26-01.337.fits"
 
 # reduced_cube = "DATACUBEFINALscipost_20191102T010934_fb6f4016.fits"
 # reduced_cube = "DATACUBEFINALscipost_20220531T034028_d33feab3.fits" # One source is nuts

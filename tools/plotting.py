@@ -296,6 +296,9 @@ def _cube_to_RGB_array(
         image_scaled = image_RGB
 
     if saturation != 1.0:
+        # Everything below the display floor is equally dark. Otherwise a channel that is ~0 (-10 in log scale) drags the luma of
+        # its pixel far down and the saturation boost lifts the other, faint channels up to full brightness (false bright dots)
+        image_scaled = np.maximum(image_scaled, lo)
         luma = (0.2126 * image_scaled[..., 0]
               + 0.7152 * image_scaled[..., 1]
               + 0.0722 * image_scaled[..., 2])[..., np.newaxis]
