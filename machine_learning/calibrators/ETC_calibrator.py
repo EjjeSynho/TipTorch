@@ -44,8 +44,8 @@ PUPIL_PATH = DATA_FOLDER / 'calibrations' / 'VLT_CALIBRATION' / 'VLT_PUPIL' / 'u
 
 def donor_keys(model_cfg: dict) -> list:
     """ PSF-model inputs a donor passes on (the keys of the fits), in the jitter / wing regime of the "model" section `model_cfg` """
-    jitter = ['J_ctrl', 'J_aniso', 'J_angle'] if model_cfg.get('anisotropic_jitter', False) else ['J_ctrl']
-    wing   = ['wing_frac_ctrl'] if model_cfg.get('wing_kernel', False) else []
+    jitter = ['J_ctrl', 'J_aniso', 'J_angle'] if model_cfg['anisotropic_jitter'] else ['J_ctrl']
+    wing   = ['wing_frac_ctrl'] if model_cfg['wing_kernel'] else []
     return ['F_ctrl', *jitter, *wing, 'r0', 'L0', 'dn', 'wind_speed_single', 'Cn2_weights', 'LO_coefs']
 
 # The calibrator telemetry features an ETC can provide (the IRLOS regime follows from the NGS magnitude, see `IRLOS_frequency`)
@@ -351,7 +351,7 @@ class ETCCalibrator:
         if name in ('donor', 'donor-nearest'):
             return DonorPredictor(self.pool, self.mean, self.scale, nearest=name.endswith('nearest'), device=self.device, **kw)
         if name == 'direct-net':
-            d = self.state.get('direct_net')
+            d = self.state['direct_net'] # None when trained with --skip-direct-net
             if d is None:
                 raise ValueError('The ETC bundle has no direct network')
             net = SmallCalibratorNet(**d['arch'])

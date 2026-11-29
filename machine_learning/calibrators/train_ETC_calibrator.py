@@ -151,7 +151,7 @@ if __name__ == '__main__':
         logger.info(f"Direct network: best validation PSF loss {direct_net['best_val_loss']:.5f}")
     elif bundle_path.exists():
         old = torch.load(bundle_path, map_location='cpu', weights_only=False)
-        direct_net = old.get('direct_net')
+        direct_net = old['direct_net']
         if direct_net is not None and direct_net['model_cfg'] != cfg['model']:
             logger.warning('The kept direct network was trained with another "model" section than the config: retrain it (no --skip-direct-net)')
         logger.info('Kept the direct network of the existing bundle')

@@ -118,7 +118,7 @@ print(f"{'Seeing':<{col_w}}  {seeings:.2f} arcsec")
 print(f"{'NGS mag':<{col_w}}  {NGS_mag:.2f}")
 
 #%%
-from tools.plotting import PlotSpetralCubeInRGB
+from tools.multisources import DisplaySpectralCube
 from matplotlib.colors import LogNorm
 
 bg_custom = np.array([-8, -6, -4, -3.5, -3.5, -3, -5]) * -1
@@ -142,14 +142,15 @@ plt.show()
 #     'contrast'  :  1.0,
 #     'wb_shift'  : -0.1,
 #     'mg_shift'  :  0.075,
-#     'min_val'   :  1,
-#     'max_val'   :  5e4,
+#     'vmin'      :  1,
+#     'vmax'      :  5e4,
 # }
 
 # λ_vis_sparse = np.linspace(440, 750, ob.N_wvl)
 
-# _ = PlotSpetralCubeInRGB(
+# _ = DisplaySpectralCube(
 #     img,
+#     cmap = None, # RGB rendering
 #     wavelengths = λ_vis_sparse,
 #     title = "Model (full spectrum)",
 #     **color_kwargs
@@ -239,8 +240,6 @@ else:
 ob.FitPSFModel(fit=['astrometry'], repeat=1, max_iter=200)
 
 #%%
-
-
 field_disentangled = ob.SimulateField(full_spectrum=False, disentangle_spectra=False, force_cpu=False)
 
 # field_disentangled = ob.SimulateField(full_spectrum=False, disentangle_spectra=False, force_cpu=False)
@@ -260,11 +259,15 @@ field_disentangled = ob.SimulateField(full_spectrum=False, disentangle_spectra=T
 data_img = ob.cube_sparse.clone() #- ob.background_sparse.view(ob.N_wvl, 1, 1)
 
 #%%
-from tools.multisources import VisualizeSources, PlotSourcesProfiles, extract_ROIs, add_ROIs
-from matplotlib.colors import LogNorm
+from tools.multisources import DisplaySpectralCube, PlotSourcesProfiles, extract_ROIs, add_ROIs
 
-display_norm = LogNorm(vmin=1, vmax=data_img.sum(dim=0).max().item()) # again, rather empirical values
-_ = VisualizeSources(data_img, field_disentangled, norm=display_norm, mask=ob.valid_mask, sources=ob.sources.table, ROI=ob.ROI_plot)
+# DisplaySpectralCube collapses λ with a mean (VisualizeSources used a sum), hence the 1/N_wvl in the limits
+display_vmin = 1.0 / ob.N_wvl
+display_vmax = data_img.mean(dim=0).max().item() # again, rather empirical values
+diff_img = (data_img - field_disentangled) * ob.valid_mask
+
+for arr, title in zip([data_img, field_disentangled, diff_img], ['Data', 'Model', 'Difference']):
+    DisplaySpectralCube(arr, sources=ob.sources, ROI=ob.ROI_plot, cmap='viridis', vmin=display_vmin, vmax=display_vmax, title=title)
 
 PlotSourcesProfiles(data_img, field_disentangled, ob.sources.table, show=False,radius=16, title='Predicted profiles + astrometry correction (spectrally binned)', y_max=350, y_min=0.25)
 
@@ -505,16 +508,17 @@ if torch.cuda.is_available(): torch.cuda.synchronize()  # wait for async GPU ker
 print(f"SimulateField (full spectrum) runtime: {time.perf_counter() - t_start:.3f} s")
 
 #%% Plot multispectral cubes as RGB images
-from tools.plotting import PlotSpetralCubeInRGB
+from tools.multisources import DisplaySpectralCube
 
 # Mapping MUSE spectral range to visible spectrum range for RGB conversion
 color_kwargs ={
+    'cmap'       :  None, # RGB rendering
     'saturation' :  2.0,
     'contrast'   :  1.75,
     'wb_shift'   : -0.3,
     'mg_shift'   :  0.15,
-    'min_val'    :  1000,
-    'max_val'    :  4*7.5e6,
+    'vmin'       :  1000,
+    'vmax'       :  4*7.5e6,
     'show'       :  False
 }
 
@@ -522,13 +526,13 @@ model_full = simulated_full[ob.ROI_plot] + ob.background_full.view(-1, 1, 1).num
 data_full  = ob.cube_full[ob.ROI_plot]
 diff_full  = np.abs(model_full - data_full)
 
-_ = PlotSpetralCubeInRGB( model_full, title="Model (full spectrum)", **color_kwargs )
+_ = DisplaySpectralCube( model_full, title="Model (full spectrum)", **color_kwargs )
 # plt.savefig(data_folder / f"plots/model_full_{ob.model_type}_{cube_path.stem}.pdf", dpi=300)
 
-_ = PlotSpetralCubeInRGB( data_full, title="Data (full spectrum)", **color_kwargs )
+_ = DisplaySpectralCube( data_full, title="Data (full spectrum)", **color_kwargs )
 # plt.savefig(data_folder / f"plots/data_full_{ob.model_type}_{cube_path.stem}.pdf", dpi=300)
 
-_ = PlotSpetralCubeInRGB( diff_full, title="Difference", **color_kwargs )
+_ = DisplaySpectralCube( diff_full, title="Difference", **color_kwargs )
 # plt.savefig(data_folder / f"plots/diff_full_{ob.model_type}_{cube_path.stem}.pdf", dpi=300)
 
 # del model_full, data_full, diff_full
@@ -547,6 +551,16 @@ PlotSourcesProfiles(
 
 #%%
 # Compute HST spectra for each source
+N_src    = ob.N_src
+λ_full   = np.asarray(ob.λ_full)
+λ_sparse = np.asarray(ob.λ_sparse).ravel()
+
+# Sparse slices are bin sums renormalized to bin averages by Δλ_full / Δλ_sparse = 1 / (channels per bin)
+flux_λ_norm = torch.tensor(1.0 / np.diff(ob.bins_sparse, axis=1).ravel(), dtype=torch.float32)
+
+src_spectra_full   = ob.GetSpectra() # disentangled spectra if available, crude PSF-core estimate otherwise
+src_spectra_sparse = ob.sources.spectra_sparse_true if ob.sources.spectra_sparse_true is not None else ob.sources.spectra_sparse
+
 HST_weights = np.array([1.0, 1.0, 0.93, 0.82, 1.0])[None, ...] * 2.35  # empirical multiplier
 src_spectra_HST = sources_df.copy().drop(columns=['x, [asec]', 'y, [asec]', 'flux (total, normalized)']).loc[sources.index]
 λ_HST = np.array([float(col[1:-1]) for col in src_spectra_HST.columns]) # [nm]
@@ -570,7 +584,7 @@ for i_src in range(130, 137):
     plt.plot(λ_full, src_spectra_full[i_src], linewidth=0.25, alpha=0.2, color=colors[i_src])
     
     # Sparse and renormalized NFM spectrum
-    plt.scatter(λ_sparse.cpu().numpy(), src_spectra_sparse[i_src].cpu().numpy(), color=colors[i_src], marker='o', s=30, alpha=0.8)
+    plt.scatter(λ_sparse, src_spectra_sparse[i_src].cpu().numpy(), color=colors[i_src], marker='o', s=30, alpha=0.8)
     # plt.plot(λ_sparse.cpu().numpy(), src_spectra_sparse[i_src].cpu().numpy(), linestyle='--', linewidth=0.5, alpha=1, color=colors[i_src])
     
     # Renormalized and corrected HST spectrum

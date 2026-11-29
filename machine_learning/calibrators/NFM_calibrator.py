@@ -167,7 +167,7 @@ class NFMDataset(Dataset):
         self.PSF_cubes   = data['PSF_cubes']
         self.telemetry   = data['telemetry']
         self.sample_ids  = data['sample_ids']
-        self.configs     = [c[0] if isinstance(c, list) else c for c in data['model_configs']]
+        self.configs     = [c[0] for c in data['model_configs']] # one config per sample, stored as a one-element list
         self.fitted_vals = data['fitted_param_values']
         self.features    = list(data['telemetry'][0].keys())
         self.telemetry_preprocessor = data['telemetry_preprocessor'] # TelemetryPreprocessor.state_dict()
@@ -188,7 +188,7 @@ class NFMDataset(Dataset):
         # (image-frame wing) are the chromatic parameters of STD_fitter.py's regimes, see PSFModelNFM.polychromatic_params
         for fit in self.fitted_vals:
             for p in ('J', 'wing_frac', 'F', 'bg', 'dx', 'dy'):
-                if p in fit and p + '_ctrl' not in fit:
+                if p in fit: # wing_frac only in the regime with the wing
                     fit[p + '_ctrl'] = fit.pop(p)
 
         self.N, self.H, self.W, self.C = self.PSF_cubes.shape
@@ -633,9 +633,6 @@ class NFMCalibratorTrainer:
 
         # PSF loss: 'legacy' (linear MSE + MAE) or 'balanced' (BalancedPSFLoss with the rest of loss_cfg), optionally plus the legacy term
         loss_cfg = dict(loss_cfg or {})
-        if removed := {k: v for k in ('fit_reg_weight', 'shrink_weight') if (v := loss_cfg.pop(k, 0.0))}: # still in the configs of older runs
-            warnings.warn(f'The parameter-space regularization was removed on 2026-10-30, {removed} ignored')
-        
         loss_type               = loss_cfg.pop('type', 'legacy')
         self.LO_sign_penalty    = loss_cfg.pop('LO_sign_penalty', True)
         self.legacy_loss_weight = loss_cfg.pop('legacy_weight', 0.0)
@@ -893,10 +890,10 @@ class NFMCalibratorTrainer:
         self.calibrator.load_state_dict(ckpt['calibrator_state_dict'])
         
         self._load_extra_state(ckpt)
-        if load_optimizer and 'optimizer_state_dict' in ckpt:
+        if load_optimizer:
             self.optimizer.load_state_dict(ckpt['optimizer_state_dict'])
-            
-        logger.info(f"Checkpoint loaded <- {path} (epoch {ckpt.get('epoch', '?')})")
+
+        logger.info(f"Checkpoint loaded <- {path} (epoch {ckpt['epoch']})")
 
 
     # ── Pretraining on the fitted values ──────────────────────────────────────
@@ -1376,8 +1373,7 @@ class FactorParameterization:
 
     @classmethod
     def from_state_dict(cls, state: dict):
-        # Bundles before 2026-10-30 also carry delta_std (the widths of the shrinkage prior) and Cn2_targets: training-only, ignored
-        return cls(**{k: v for k, v in state.items() if k not in ('delta_std', 'Cn2_targets')})
+        return cls(**state)
 
 
 class NFMFactorCalibrator(NFMCalibrator):
@@ -1469,9 +1465,7 @@ class NFMFactorCalibratorTrainer(NFMCalibratorTrainer):
 
 
     def _load_extra_state(self, state: dict) -> None:
-        for k, v in state.get('consts', {}).items(): # the optimized shared keys in physical units
-            if k in self.optimized_params:
-                self.optimized_params[k].data = self.outputs_transformer.transforms[k](_as_float_tensor(v, self.device).reshape(1, -1))
+        for k, v in state['consts'].items(): # the optimized shared keys in physical units
+            self.optimized_params[k].data = self.outputs_transformer.transforms[k](_as_float_tensor(v, self.device).reshape(1, -1))
 
-        if 'factor_parameterization' in state:
-            self.parameterization = FactorParameterization.from_state_dict(state['factor_parameterization']).to(self.device)
+        self.parameterization = FactorParameterization.from_state_dict(state['factor_parameterization']).to(self.device)
