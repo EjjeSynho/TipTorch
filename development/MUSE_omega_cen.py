@@ -26,7 +26,7 @@ RAW_FOLDER   = data_folder / "raw_data"
 CUBES_FOLDER = data_folder / "reduced_cubes"
 CACHE_FOLDER = data_folder / "cached_cubes"
 
-default_device = torch.device("cuda:0")
+default_device = torch.device("cuda:1")
 
 #%%
 files_matches, _ = MatchRawWithCubes(RAW_FOLDER, CUBES_FOLDER, verbose=False)
@@ -286,7 +286,7 @@ diff_img = (data_img - field_disentangled) * ob.valid_mask
 for arr, title in zip([data_img, field_disentangled, diff_img], ['Data', 'Model', 'Difference']):
     DisplaySpectralCube(arr, sources=ob.sources, ROI=ob.ROI_plot, cmap='viridis', vmin=display_vmin, vmax=display_vmax, title=title)
 
-PlotSourcesProfiles(data_img, field_disentangled, ob.sources.table, show=False,radius=16, title='Predicted profiles + astrometry correction (spectrally binned)', y_max=350, y_min=0.25)
+PlotSourcesProfiles(data_img, field_disentangled, ob.sources.table, show=False, radius=16, title='Predicted profiles + astrometry correction (spectrally binned)', y_max=350, y_min=0.25)
 
 #%%
 if 'fitted' in model_cache.stem:

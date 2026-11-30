@@ -34,6 +34,7 @@ class PSFModelNFM:
         model_type     = None,    # 'physics-based' | 'psfao' | 'hybrid'
         anisotropic_jitter = False, # stretch the isotropic jitter J by J_aniso along the axis at the angle J_angle (image frame)
         wing_kernel        = False, # image-frame wing of the PSF (TipTorch.WingKernel): wing_frac (chromatic), wing_width, wing_width_t, wing_angle
+        resampling         = 'exact', # TipTorch.OTF2PSF: 'exact' detector sampling, or 'legacy' (crop + bilinear resize, to reproduce older fits)
         *, # MUSE NFM spectral data
         λ_min        = 475.e-9,
         λ_max        = 935.e-9,
@@ -64,11 +65,12 @@ class PSFModelNFM:
         # TipTorch builds the kernel on the image-frame frequency grid, so it does not turn with the pupil angle (J_angle = 0 stays along the
         # image axes whatever the derotator state).
         self.anisotropic_jitter = anisotropic_jitter
-        # Elongated wing of the PSF along the image columns (rotated by wing_angle), fixed in the image frame: the detector-frame
-        # halo excess of the MUSE NFM data (slicer / spectrograph spread) that neither the pupil-frame PSDs nor a jitter can represent.
+        # Elongated "wing" of the PSF along the image columns (rotated by wing_angle), fixed in the image frame: the detector-frame
+        # halo excess of the MUSE NFM data (slicer or spectrograph spread?) that neither the pupil-frame PSDs nor a jitter can represent.
         # Inputs: wing_frac (flux fraction, chromatic, fitted) and the achromatic shape wing_width [px] along the axis, wing_width_t [px]
         # across it (0 = a one-dimensional line) and wing_angle [deg], created non-optimizable: dataset-wide constants (5 x 1.5 px, 0 deg)
-        self.wing_kernel = wing_kernel
+        self.wing_kernel   = wing_kernel
+        self.resampling    = resampling
         self.__config_raw  = config # Input config dictionary, defined in TipTop-style
         self.device        = torch.device(device)
         self.dtype         = dtype
@@ -105,7 +107,7 @@ class PSFModelNFM:
         # the isotropic J; the anisotropy, when enabled, is the achromatic stretch composed with it in _resolve_jitter (see anisotropic_jitter)
         self.jitter_params = ['J']
         # The achromatic entries of the stretched kernel, fitted jointly with the jitter width; empty when the kernel stays isotropic
-        self.aniso_jitter_params = ['J_aniso', 'J_angle'] if self.anisotropic_jitter else []
+        self.aniso_jitter_params  = ['J_aniso', 'J_angle'] if self.anisotropic_jitter else []
         self.polychromatic_params = ['F', 'dx', 'dy', 'bg', 'F_norm_λ'] + (['chrom_defocus'] if self.chrom_defocus else self.jitter_params) + \
                                     (['wing_frac'] if self.wing_kernel else [])
 
@@ -164,6 +166,7 @@ class PSFModelNFM:
             'chrom_defocus':  self.chrom_defocus,
             'anisotropic_jitter': self.anisotropic_jitter,
             'wing_kernel':    self.wing_kernel,
+            'resampling':     self.resampling,
             'model_type':     self.model_type,
             'use_Moffat':     self.use_Moffat,   # kept for backward compat readers
             'retain_PSDs':    self.retain_PSDs,
@@ -222,6 +225,7 @@ class PSFModelNFM:
             # _init_configs itself; only a pre-processed config (tensors) is moved to the requested device here
             if isinstance(config, (list, tuple)) or 'NumberSources' not in config:
                 return config
+            
             sample_value = config['atmosphere']['Seeing']
             if not (torch.is_tensor(sample_value) and sample_value.device == device):
                 from tiptorch.managers.config_manager import ConfigManager
@@ -246,6 +250,7 @@ class PSFModelNFM:
             chrom_defocus  = store_data.get('chrom_defocus', False),
             anisotropic_jitter = store_data.get('anisotropic_jitter', False),
             wing_kernel    = store_data.get('wing_kernel', False),
+            resampling     = store_data.get('resampling', 'exact'),
             model_type     = store_data.get('model_type', 'hybrid' if store_data.get('use_Moffat', False) else 'physics-based'),
             retain_PSDs    = store_data.get('retain_PSDs', False),
             Z_mode_max     = store_data.get('Z_mode_max', 9),
@@ -314,11 +319,15 @@ class PSFModelNFM:
             chrom_defocus   = self.chrom_defocus,
             anisotropic_jitter = self.anisotropic_jitter,
             wing_kernel     = self.wing_kernel,
-            N_spline_nodes  = self.N_wvl_ctrl,
+            resampling      = self.resampling,
+            N_spline_nodes  = self.N_wvl_ctrl if self.use_splines else None,
             model_type      = self.model_type,
             Z_mode_max      = self.Z_mode_max,
             device          = self.device,
-            dtype           = self.model.dtype
+            dtype           = self.model.dtype,
+            λ_min           = self.λ_min,
+            λ_max           = self.λ_max,
+            num_λ_slices    = self.num_λ_slices,
         )
         # Deep copy the TipTorch model state
         if hasattr(self.model, 'state_dict'):
@@ -407,7 +416,11 @@ class PSFModelNFM:
             device = self.device,
             oversampling = 1,
             retain_PSDs = self.retain_PSDs,
-            dtype = self.dtype
+            dtype = self.dtype,
+            resampling = self.resampling,
+            # One grid for the whole spectrum: the sparse wavelengths, the batches of the full spectrum and any wavelength subset give the
+            # same PSF at the same wavelength (see TipTorch.InitGrids)
+            grid_wavelengths = (self.λ_min, self.λ_max),
         )
 
 
@@ -767,6 +780,140 @@ class PSFModelNFM:
         self.model.SetImageSize(img_size)
     
     
+    def _spectral_range_indices(self, λ_min=None, λ_max=None) -> tuple[torch.Tensor, torch.Tensor]:
+        ''' The slices of the full MUSE NFM spectrum within [λ_min, λ_max] ('None' = the respective end): λ_range [N_λ_range] and their positions in λ_full '''
+        λ_lo = self.λ_full.min().item() if λ_min is None else λ_min
+        λ_hi = self.λ_full.max().item() if λ_max is None else λ_max
+
+        mask = (self.λ_full >= λ_lo) & (self.λ_full <= λ_hi)
+        if mask.sum() == 0:
+            raise ValueError(f"No wavelength slices found in [{λ_lo}, {λ_hi}]. Check units.")
+
+        return self.λ_full[mask], mask.nonzero(as_tuple=True)[0]
+
+
+    def _resolve_src_ids(self, src_ids) -> list[int]:
+        ''' The sources to simulate as a list of ids: 'None' selects all of them, an int a single one '''
+        if src_ids is None:
+            return list(range(self.model.N_src))
+        if isinstance(src_ids, int):
+            return [src_ids]
+        return list(src_ids)
+
+
+    @torch.no_grad()
+    def _simulate_slices(self, global_indices, src_ids_list, λ_batch_size, sequential, verbose, store) -> None:
+        '''
+        Core of the full-spectrum simulation. Simulates the slices 'global_indices' of λ_full (any increasing subset of it) in batches of
+        'λ_batch_size' slices and hands every simulated batch over to store(src_sl, out_sl, PSFs): PSFs [n_src, n_λ, N_pix, N_pix] lives on
+        self.device and holds the sources src_ids_list[src_sl] at the slices global_indices[out_sl]. The batches come in increasing λ order,
+        with the sources one at a time when 'sequential' (src_sl = slice(i, i+1)), all together otherwise (src_sl = slice(None)).
+        The sparse-grid state of the model is restored afterwards.
+        '''
+        λ_range   = self.λ_full[global_indices]
+        N_src_sim = len(src_ids_list)
+        _N_src    = self.model.N_src
+
+        # ── 1. Build the fully-evaluated model inputs dict ─────────────────────────────
+        x_dict = self.inputs_manager.to_dict()
+        x_dict_λ_full = {}
+        # Chromatic defocus of the sparse grid, to restore the static OTF of the sparse grid at the end
+        chrom_defocus_sparse = self.evaluate_splines(x_dict['chrom_defocus_ctrl'], self.λ_sim_normed) if (self.chrom_defocus and 'chrom_defocus_ctrl' in x_dict) \
+                               else (x_dict.get('chrom_defocus') if self.chrom_defocus else None)
+
+        for entry in self.polychromatic_params:
+            if entry + '_ctrl' in x_dict:
+                x_dict_λ_full[entry] = self.evaluate_splines(x_dict[entry + '_ctrl'], self.λ_full_normed)
+                x_dict.pop(entry + '_ctrl')
+
+        # Jitter: the chromatic J has just been evaluated on the full grid and lives in x_dict_λ_full together with the Jx / Jy built from it
+        # (so that they get sliced per wavelength batch), the achromatic entries (the J of the chromatic-defocus regime, J_aniso, J_angle) in x_dict
+        self._resolve_jitter(x_dict, J_holder=x_dict_λ_full if 'J' in x_dict_λ_full else x_dict)
+
+        if 'wind_speed_single' in x_dict:
+            x_dict['wind_speed'] = torch.nn.functional.pad(x_dict['wind_speed_single'].view(-1, 1), (0, self.model.N_L - 1))
+            x_dict.pop('wind_speed_single')
+
+        if 'wind_dir_single' in x_dict:
+            x_dict['wind_dir'] = torch.nn.functional.pad(x_dict['wind_dir_single'].view(-1, 1), (0, self.model.N_L - 1))
+            x_dict.pop('wind_dir_single')
+
+        # Static phase of the SPARSE grid (restored at the end); the full-grid batches get their own phase in the loop below
+        phase_ = self.phase_func(x_dict['LO_coefs'], chrom_defocus_sparse) if self.LO_NCPAs else None
+
+        x_dict.update(x_dict_λ_full)
+
+        per_src_params       = [p.replace('_ctrl', '') for p in self.inputs_manager.input_managers['per_src'].to_dict().keys()]
+        polychromatic_params = list(x_dict_λ_full.keys())
+
+        # Shared non-chromatic entries - constant across λ and sources
+        x_ = { key: x_dict[key] for key in x_dict if key not in per_src_params and key not in polychromatic_params }
+
+        # ── 2. Wavelength batches ──────────────────────────────────────────────────
+        N_λ_range    = len(λ_range)
+        out_batches  = [slice(i, min(i + λ_batch_size, N_λ_range)) for i in range(0, N_λ_range, λ_batch_size)]
+        _initial_wvl = self.λ_sim.clone()
+
+        if verbose:
+            from tqdm import tqdm
+            pbar = tqdm(total=N_λ_range, desc='Simulating spectral range')
+
+        # ── 3. PSF simulation loop ──────────────────────────────────────────────────
+        self.model.N_src = 1 if sequential else N_src_sim
+
+        try:
+            for out_sl in out_batches:
+                global_sl = global_indices[out_sl]
+                λ_batch   = λ_range[out_sl]
+
+                if verbose:
+                    pbar.update(len(λ_batch))
+
+                # When LO NCPAs are active, ComputeStaticOTF(phase) below immediately overwrites
+                # the diffraction-limited static OTF; skip the wasted pupil FFT inside SetWavelengths.
+                self.model.SetWavelengths(λ_batch, refresh_static_OTF=not self.LO_NCPAs)
+
+                for entry in polychromatic_params:
+                    x_[entry] = x_dict[entry][..., global_sl]
+
+                # LO NCPAs induced phase error is shared between all sources, but varies with λ
+                if self.LO_NCPAs:
+                    cd_batch = x_dict['chrom_defocus'][..., global_sl] if self.chrom_defocus else None
+                    self.model.ComputeStaticOTF(self.phase_func(x_dict['LO_coefs'], cd_batch))
+
+                if sequential:
+                    for out_idx, src_id in enumerate(src_ids_list):
+                        for entry in per_src_params:
+                            x_[entry] = (x_dict[entry][src_id, global_sl].unsqueeze(0) if entry in polychromatic_params else x_dict[entry][src_id, ...].unsqueeze(0))
+
+                        store(slice(out_idx, out_idx + 1), out_sl, self.model(x_, None, None))
+                else:
+                    for entry in per_src_params:
+                        x_[entry] = (x_dict[entry][src_ids_list, :][:, global_sl] if entry in polychromatic_params else x_dict[entry][src_ids_list, ...])
+
+                    store(slice(None), out_sl, self.model(x_, None, None))
+
+        finally:
+            # ── 4. Restore sparse model state ──────────────────────────────────────────────
+            self.model.N_src = _N_src
+            # Call self.model.SetWavelengths directly to bypass the early-return guard in
+            # NFMWrapper.SetWavelengths: the loop updated self.model's grids directly without
+            # going through the wrapper, so self.λ_sim still holds the original sparse values
+            # while self.model is configured for the last λ-batch.
+            self.model.SetWavelengths(_initial_wvl, refresh_static_OTF=not self.LO_NCPAs)
+
+            if self.LO_NCPAs:
+                self.model.ComputeStaticOTF(phase_)
+
+            if verbose:
+                pbar.close()
+
+        # NOTE: no torch.cuda.empty_cache() here on purpose. When SimulateSpectralRange is
+        # called repeatedly (e.g. from disentangle_flux_batched), the per-call sync
+        # dominates the total run-time. Callers that need to release the cached VRAM can
+        # invoke torch.cuda.empty_cache() themselves after the whole loop is done.
+
+
     @torch.no_grad()
     def SimulateSpectralRange(
         self,
@@ -802,131 +949,16 @@ class PSFModelNFM:
         PSFs_out : torch.Tensor  [N_src_sim, N_λ_range, N_pix, N_pix]
         λ_range  : torch.Tensor  [N_λ_range]  - the wavelengths that were simulated
         '''
-        
-        # ── 1. Resolve the spectral sub-range ──────────────────────────────────
-        λ_lo = self.λ_full.min().item() if λ_min is None else λ_min
-        λ_hi = self.λ_full.max().item() if λ_max is None else λ_max
+        λ_range, global_indices = self._spectral_range_indices(λ_min, λ_max)
+        src_ids_list = self._resolve_src_ids(src_ids)
 
-        mask = (self.λ_full >= λ_lo) & (self.λ_full <= λ_hi)
-        if mask.sum() == 0:
-            raise ValueError(f"No wavelength slices found in [{λ_lo}, {λ_hi}]. Check units.")
+        device   = torch.device('cpu') if force_cpu else self.device
+        PSFs_out = torch.zeros((len(src_ids_list), len(λ_range), self.model.N_pix, self.model.N_pix), device=device)
 
-        λ_range        = self.λ_full[mask]               # [N_λ_range]
-        global_indices = mask.nonzero(as_tuple=True)[0]  # positions in λ_full
+        def store(src_sl, out_sl, PSFs):
+            PSFs_out[src_sl, out_sl] = PSFs.cpu() if force_cpu else PSFs
 
-        # ── 2. Resolve source list ──────────────────────────────────────────────
-        _N_src = self.model.N_src
-        
-        if src_ids is None:
-            src_ids_list = list(range(_N_src))
-        elif isinstance(src_ids, int):
-            src_ids_list = [src_ids]
-        else:
-            src_ids_list = list(src_ids)
-            
-        N_src_sim = len(src_ids_list)
-
-        # ── 3. Build the fully-evaluated model inputs dict ─────────────────────────────
-        x_dict = self.inputs_manager.to_dict()
-        x_dict_λ_full = {}
-        # Chromatic defocus of the sparse grid, to restore the static OTF of the sparse grid at the end
-        chrom_defocus_sparse = self.evaluate_splines(x_dict['chrom_defocus_ctrl'], self.λ_sim_normed) if (self.chrom_defocus and 'chrom_defocus_ctrl' in x_dict) \
-                               else (x_dict.get('chrom_defocus') if self.chrom_defocus else None)
-
-        for entry in self.polychromatic_params:
-            if entry + '_ctrl' in x_dict:
-                x_dict_λ_full[entry] = self.evaluate_splines(x_dict[entry + '_ctrl'], self.λ_full_normed)
-                x_dict.pop(entry + '_ctrl')
-
-        # Jitter: the chromatic J has just been evaluated on the full grid and lives in x_dict_λ_full together with the Jx / Jy built from it
-        # (so that they get sliced per wavelength batch), the achromatic entries (the J of the chromatic-defocus regime, J_aniso, J_angle) in x_dict
-        self._resolve_jitter(x_dict, J_holder=x_dict_λ_full if 'J' in x_dict_λ_full else x_dict)
-
-        if 'wind_speed_single' in x_dict:
-            x_dict['wind_speed'] = torch.nn.functional.pad(x_dict['wind_speed_single'].view(-1, 1), (0, self.model.N_L - 1))
-            x_dict.pop('wind_speed_single')
-
-        if 'wind_dir_single' in x_dict:
-            x_dict['wind_dir'] = torch.nn.functional.pad(x_dict['wind_dir_single'].view(-1, 1), (0, self.model.N_L - 1))
-            x_dict.pop('wind_dir_single')
-
-        # Static phase of the SPARSE grid (restored at the end); the full-grid batches get their own phase in the loop below
-        phase_ = self.phase_func(x_dict['LO_coefs'], chrom_defocus_sparse) if self.LO_NCPAs else None
-
-        x_dict.update(x_dict_λ_full)
-
-        per_src_params       = [p.replace('_ctrl', '') for p in self.inputs_manager.input_managers['per_src'].to_dict().keys()]
-        polychromatic_params = list(x_dict_λ_full.keys())
-        
-        # Shared non-chromatic entries - constant across λ and sources
-        x_ = { key: x_dict[key] for key in x_dict if key not in per_src_params and key not in polychromatic_params }
-
-        # ── 4. Allocate output ──────────────────────────────────────────────────
-        device    = torch.device('cpu') if force_cpu else self.device
-        N_λ_range = len(λ_range)
-        PSFs_out  = torch.zeros((N_src_sim, N_λ_range, self.model.N_pix, self.model.N_pix), device=device)
-
-        out_batches  = [slice(i, min(i + λ_batch_size, N_λ_range)) for i in range(0, N_λ_range, λ_batch_size)]
-        _initial_wvl = self.λ_sim.clone()
-
-        if verbose:
-            from tqdm import tqdm
-            pbar = tqdm(total=N_λ_range, desc='Simulating spectral range')
-            
-        # ── 5. PSF simulation loop ──────────────────────────────────────────────────
-        self.model.N_src = 1 if sequential else N_src_sim
-
-        for out_sl in out_batches:
-            global_sl = global_indices[out_sl]
-            λ_batch   = λ_range[out_sl]
-
-            if verbose:
-                pbar.update(len(λ_batch))
-
-            # When LO NCPAs are active, ComputeStaticOTF(phase) below immediately overwrites
-            # the diffraction-limited static OTF; skip the wasted pupil FFT inside SetWavelengths.
-            self.model.SetWavelengths(λ_batch, refresh_static_OTF=not self.LO_NCPAs)
-
-            for entry in polychromatic_params:
-                x_[entry] = x_dict[entry][..., global_sl]
-
-            # LO NCPAs induced phase error is shared between all sources, but varies with λ
-            if self.LO_NCPAs:
-                cd_batch = x_dict['chrom_defocus'][..., global_sl] if self.chrom_defocus else None
-                self.model.ComputeStaticOTF(self.phase_func(x_dict['LO_coefs'], cd_batch))
-
-            if sequential:
-                for out_idx, src_id in enumerate(src_ids_list):
-                    for entry in per_src_params:
-                        x_[entry] = (x_dict[entry][src_id, global_sl].unsqueeze(0) if entry in polychromatic_params else x_dict[entry][src_id, ...].unsqueeze(0))
-                        
-                    result = self.model(x_, None, None)
-                    PSFs_out[out_idx, out_sl] = result.cpu() if force_cpu else result
-            else:
-                for entry in per_src_params:
-                    x_[entry] = (x_dict[entry][src_ids_list, :][:, global_sl] if entry in polychromatic_params else x_dict[entry][src_ids_list, ...])
-                
-                result = self.model(x_, None, None)
-                PSFs_out[:, out_sl] = result.cpu() if force_cpu else result
-
-        # ── 6. Restore sparse model state ──────────────────────────────────────────────
-        self.model.N_src = _N_src
-        # Call self.model.SetWavelengths directly to bypass the early-return guard in
-        # NFMWrapper.SetWavelengths: the loop updated self.model's grids directly without
-        # going through the wrapper, so self.λ_sim still holds the original sparse values
-        # while self.model is configured for the last λ-batch.
-        self.model.SetWavelengths(_initial_wvl, refresh_static_OTF=not self.LO_NCPAs)
-        
-        if self.LO_NCPAs:
-            self.model.ComputeStaticOTF(phase_)
-
-        if verbose:
-            pbar.close()
-
-        # NOTE: no torch.cuda.empty_cache() here on purpose. When SimulateSpectralRange is
-        # called repeatedly (e.g. from disentangle_flux_batched), the per-call sync
-        # dominates the total run-time. Callers that need to release the cached VRAM can
-        # invoke torch.cuda.empty_cache() themselves after the whole loop is done.
+        self._simulate_slices(global_indices, src_ids_list, λ_batch_size, sequential, verbose, store)
 
         return PSFs_out, λ_range   # [N_src_sim, N_λ_range, N_pix, N_pix], [N_λ_range]
 
@@ -938,6 +970,112 @@ class PSFModelNFM:
             sequential=True, verbose=verbose, force_cpu=force_cpu,
         )
         return PSFs
+
+
+    @staticmethod
+    def _interpolation_nodes(N_slices: int, λ_stride: int) -> torch.Tensor:
+        '''
+        Positions of the slices that SimulateSpectralRangeInterpolated simulates among N_slices consecutive ones: every λ_stride-th slice, the
+        comb centred so that the slices left beyond the first and the last node differ in number by at most one (they are extrapolated); a
+        comb on both ends is used when it exists (N_slices - 1 divisible by λ_stride). For the 3681 MUSE NFM slices (9 x 409) and
+        λ_stride = 3**N, the nodes are the central slices of the blocks of λ_stride slices: 1227 nodes for 3 (one slice extrapolated at either
+        end), 409 for 9 (four slices). At least two nodes: the two ends of the range for a stride longer than the range.
+        '''
+        if λ_stride <= 1 or N_slices <= 2:
+            return torch.arange(N_slices)
+        nodes = torch.arange(((N_slices - 1) % λ_stride) // 2, N_slices, λ_stride)
+        return nodes if nodes.numel() >= 2 else torch.tensor([0, N_slices - 1])
+
+
+    @torch.no_grad()
+    def SimulateSpectralRangeInterpolated(
+        self,
+        λ_min         = None,
+        λ_max         = None,
+        src_ids       = None,
+        λ_stride      = 3,
+        λ_batch_size  = 100,
+        sequential    = True,
+        verbose       = False,
+        force_cpu     = True,
+        interpolation = 'linear',
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        '''
+        Approximation of SimulateSpectralRange: only every λ_stride-th slice of the range is simulated (the nodes, see _interpolation_nodes),
+        the PSFs of the slices in between are interpolated along the wavelength. Over the 3681 slices of the full MUSE NFM spectrum,
+        λ_stride = 3**N simulates 1227 (N = 1) or 409 (N = 2) slices. The output is laid out as the one of SimulateSpectralRange, with all
+        the slices of the range. The node slices are exact (TipTorch simulates every wavelength on the grid of the whole spectrum, whatever
+        the batch); the slices beyond the first and the last node are extrapolated, (λ_stride - 1) / 2 of them at either end for an odd
+        stride that divides the range.
+
+        The interpolation runs on self.device batch by batch, as the nodes are simulated: no cube of nodes is kept, only the output is moved
+        to the CPU (force_cpu), as in SimulateSpectralRange.
+
+        Parameters
+        ----------
+        λ_min, λ_max, src_ids, sequential, verbose, force_cpu :
+            As in SimulateSpectralRange.
+        λ_stride : int
+            One simulated slice per λ_stride slices (1 = SimulateSpectralRange).
+        λ_batch_size : int
+            Number of simulated (node) slices per forward pass, at least 2.
+        interpolation : str
+            Interpolation along the wavelength between the nodes, only 'linear' for now.
+
+        Returns
+        -------
+        PSFs_out : torch.Tensor  [N_src_sim, N_λ_range, N_pix, N_pix]
+        λ_range  : torch.Tensor  [N_λ_range]  - all the wavelengths of the range, simulated and interpolated
+        '''
+        if interpolation != 'linear':
+            raise NotImplementedError(f"Only the 'linear' interpolation is implemented so far, got '{interpolation}'.")
+        if int(λ_stride) != λ_stride or λ_stride < 1:
+            raise ValueError(f"λ_stride must be a positive integer, got {λ_stride}.")
+
+        λ_range, global_indices = self._spectral_range_indices(λ_min, λ_max)
+        N_λ_range = len(λ_range)
+        nodes     = self._interpolation_nodes(N_λ_range, int(λ_stride)) # positions of the nodes in λ_range
+        N_nodes   = nodes.numel()
+
+        if N_nodes == N_λ_range: # nothing to interpolate
+            return self.SimulateSpectralRange(λ_min, λ_max, src_ids, λ_batch_size, sequential, verbose, force_cpu)
+
+        # Interval (nodes[k], nodes[k+1]] of every slice of the range, k clamped to the first / last interval for the slices outside of
+        # the nodes (their weight leaves [0, 1]: linear extrapolation). The MUSE NFM grid is uniform, so the slice positions are the
+        # wavelengths up to an affine map: interpolating over them is interpolating in λ, with exact weights (1 on the nodes)
+        positions = torch.arange(N_λ_range)
+        k = (torch.searchsorted(nodes, positions) - 1).clamp(0, N_nodes - 2)
+        w = (positions - nodes[k]) / (nodes[k + 1] - nodes[k])
+        k = k.to(self.device)
+        w = w.to(self.device).view(1, -1, 1, 1)
+
+        src_ids_list = self._resolve_src_ids(src_ids)
+        device       = torch.device('cpu') if force_cpu else self.device
+        PSFs_out     = torch.zeros((len(src_ids_list), N_λ_range, self.model.N_pix, self.model.N_pix), device=device)
+        # The last node of the previous batch, per source: it opens the first interval of the next batch
+        last_node    = torch.zeros((len(src_ids_list), 1, self.model.N_pix, self.model.N_pix), device=self.device)
+        nodes_list   = nodes.tolist()
+
+        def store(src_sl, out_sl, PSFs):
+            # PSFs: the nodes out_sl of the sources src_sl. Fills the slices from the one after the previous batch's last node (from the
+            # start of the range for the first batch) up to this batch's last node (to the end of the range for the last batch)
+            first, stop = out_sl.start, out_sl.stop
+            if first == 0:
+                PSFs_nodes, k_0, t_0 = PSFs, 0, 0
+            else:
+                PSFs_nodes, k_0, t_0 = torch.cat([last_node[src_sl], PSFs], dim=1), first - 1, nodes_list[first - 1] + 1
+            t_1 = nodes_list[stop - 1] + 1 if stop < N_nodes else N_λ_range
+            last_node[src_sl] = PSFs[:, -1:]
+
+            k_local = k[t_0:t_1] - k_0
+            PSFs_interp = torch.lerp(PSFs_nodes[:, k_local], PSFs_nodes[:, k_local + 1], w[:, t_0:t_1])
+            PSFs_out[src_sl, t_0:t_1] = PSFs_interp.cpu() if force_cpu else PSFs_interp
+
+        # At least two nodes in the first batch, to extrapolate the slices before the first node
+        self._simulate_slices(global_indices[nodes.to(global_indices.device)], src_ids_list, max(int(λ_batch_size), 2), sequential, verbose, store)
+
+        return PSFs_out, λ_range   # [N_src_sim, N_λ_range, N_pix, N_pix], [N_λ_range]
+
 
 
     @torch.no_grad()

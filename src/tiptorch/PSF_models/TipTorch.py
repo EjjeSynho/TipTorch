@@ -263,10 +263,15 @@ class TipTorch(torch.nn.Module):
 
         self.NoiseGain() # Compute the noise gain
               
-        # Initialize index of refraction values
-        self.IOR_src_wvl = self.n_air(self.wvl)
-        self.IOR_wvl_atm = self.n_air(self.wvl_atm)
-        self.IOR_GS_wvl  = self.n_air(self.GS_wvl) # GS_wvl may depend on the filter for SCAO or on LGS wavelength
+        # Air refractivity N = n - 1 and index of refraction n. The atmospheric dispersion terms (ChromatismPSD, DifferentialRefractionPSD)
+        # use differences of N between two wavelengths (~2e-6 in the visible), so they take them from N itself: n = 1 + N in float32 rounds N
+        # to steps of 1.2e-7, which made both PSDs jump (by ~5 % of the residual PSD for MUSE NFM) between some neighbouring wavelengths
+        self.refr_src_wvl = self.n_air.get_refractivity(self.wvl)
+        self.refr_wvl_atm = self.n_air.get_refractivity(self.wvl_atm)
+        self.refr_GS_wvl  = self.n_air.get_refractivity(self.GS_wvl) # GS_wvl may depend on the filter for SCAO or on LGS wavelength
+        self.IOR_src_wvl  = self.refr_src_wvl + 1.0
+        self.IOR_wvl_atm  = self.refr_wvl_atm + 1.0
+        self.IOR_GS_wvl   = self.refr_GS_wvl  + 1.0
  
  
     def _init_error_terms(self):
@@ -505,19 +510,57 @@ class TipTorch(torch.nn.Module):
         return odd
         
     
+    def _extend_grid_range(self, wvl: torch.Tensor) -> None:
+        ''' Extend the wavelength range of the grid (see InitGrids) to the wavelengths wvl when they fall outside of it '''
+        wvl_min, wvl_max = wvl.min().item(), wvl.max().item()
+        if self.grid_wvl_range is None:
+            self.grid_wvl_range = (wvl_min, wvl_max)
+            return
+        grid_min, grid_max = self.grid_wvl_range
+        # The margin keeps float32 copies of the same wavelengths inside the range
+        if wvl_min < grid_min * (1 - 1e-6) or wvl_max > grid_max * (1 + 1e-6):
+            self.grid_wvl_range = (min(wvl_min, grid_min), max(wvl_max, grid_max))
+
+
+    def SetGridWavelengths(self, wvl_min: float, wvl_max: float) -> None:
+        '''
+        Build the grid for the wavelength range [wvl_min, wvl_max] [m] (extended to the simulated wavelengths if they fall outside of it):
+        every wavelength of the range is then simulated on the same grid, whatever the other wavelengths simulated with it (see InitGrids)
+        '''
+        self.grid_wvl_range = (float(min(wvl_min, wvl_max)), float(max(wvl_min, wvl_max)))
+        self.Update(grids=True, pupils=False, tomography=True)
+
+
     def InitGrids(self) -> None:
         # Initialize grids and frequency masks for PSD and OTF computations.
-        # for all generated PSDs and OTFs within one PSF batch the sampling must be the same
-        pixels_per_l_D = self.wvl * self.rad2mas / (self.psInMas * self.D)
-        self.sampling_factor = 2./pixels_per_l_D * self.oversampling
-        self.sampling_factor /= torch.clamp(self.sampling_factor, 0, 1).min()
-        
-        self.sampling = self.sampling_factor * pixels_per_l_D # must be = 2*oversampling
-        self.sampling_min = self.sampling.min().item()
+        #
+        # The grid (sampling, OTF size, frequency grids, masks) is built for the wavelength RANGE self.grid_wvl_range, not for the simulated
+        # wavelengths: the PSF at a given wavelength then does not depend on the other wavelengths simulated with it (a batch of the full
+        # spectrum, a subset of the wavelengths). The size of the grid sets the frequency extent of the PSD, so a grid set by the shortest
+        # wavelength of every batch changed the phase variance from one batch to the next. The range is that of the config wavelengths at
+        # construction (or grid_wavelengths / SetGridWavelengths), and it only grows: wavelengths outside of it extend it.
+        self._extend_grid_range(self.wvl)
+        grid_wvl_min, grid_wvl_max = self.grid_wvl_range
 
+        # Detector pixels per λ/D, at the simulated wavelengths [1, N_wvl] and at the ends of the range of the grid
+        pixels_per_l_D = self.wvl * self.rad2mas / (self.psInMas * self.D)
+        pixels_per_l_D_at = lambda wvl: (wvl * self.rad2mas / (self.psInMas * self.D)).max().item()
+
+        # The grid samples the PSF at 2*oversampling pixels per λ/D (Nyquist), or finer when the detector itself samples the longest wavelength
+        # of the range finer than that: the grid pixels are then never larger than the detector pixels. The sampling (grid pixels per λ/D) is
+        # the same at all wavelengths; it is computed in double precision from the range, so that it is exactly 2*oversampling in the common
+        # undersampled case (the float32 product sampling_factor * pixels_per_l_D gave 1.9999999 for some sets of wavelengths, see the AO mask)
+        renorm = min(1.0, 2.0 * self.oversampling / pixels_per_l_D_at(grid_wvl_max))
+        self.sampling_min = 2.0 * self.oversampling / renorm
+        self.sampling = torch.full_like(self.wvl, self.sampling_min) # [1, N_wvl]
+        # Grid pixels per detector pixel at every simulated wavelength (>= 1), the resampling factor of OTF2PSF
+        self.sampling_factor = 2.0 * self.oversampling / pixels_per_l_D / renorm
+
+        # The grid covers the field of view at the shortest wavelength of the range. nOtfs (the per-wavelength crop sizes) serve only the
+        # 'legacy' resampling of OTF2PSF and never exceed the grid
         self.nOtfs = self._to_odd_arr(self.N_pix * self.sampling_factor.cpu().numpy().flatten())
-        self.nOtf  = self.nOtfs.max().item()
-        self.dk    = 1.0 / self.D / self.sampling.min() # PSD spatial frequency step
+        self.nOtf  = max(self._to_odd(self.N_pix * self.sampling_min / pixels_per_l_D_at(grid_wvl_min)), int(self.nOtfs.max()))
+        self.dk    = 1.0 / self.D / self.sampling_min # PSD spatial frequency step
                 
         # Initialize PSD spatial frequencies in the image frame (the pupil-frame grids of the rotated pupil are derived from them on demand
         # by kxy_AO_(), see the class docstring)
@@ -542,8 +585,12 @@ class TipTorch(torch.nn.Module):
 
         # Compute the frequency mask for the AO corrected and uncorrected frequency regions
         # rim_width = self.make_tensor(0.1)
+        # The cut-off circle itself is excluded (as P3's k² < kc²), with a margin: whenever kc is a multiple of the grid step (Nyquist
+        # sampling and a DM pitch of D / N_act, e.g. kc = 40 dk for MUSE NFM) whole rows of grid points lie exactly on it, and float rounding
+        # of the sampling used to decide whether they are corrected (nOtf_AO = 79 or 81 for MUSE NFM depending on the set of wavelengths,
+        # i.e. a 5 % change of the PSD normalization through dk below). 79 is the value of the MUSE NFM standard-star fits
         self.mask_corrected = torch.zeros_like(self.k2).int()
-        self.mask_corrected [self.k2 <= self.kc**2] = 1.0
+        self.mask_corrected [self.k2 < self.kc**2 * (1 - 1e-6)] = 1.0
         self.mask = 1.0 - self.mask_corrected
         
         mask_slice = self.mask_corrected[self.mask_corrected.shape[0]//2, :].tolist()
@@ -703,10 +750,35 @@ class TipTorch(torch.nn.Module):
 
         OTF = self._FFTAutoCorr(phase_padded)
         OTF = OTF.view(1, 1, *OTF.shape) if OTF.ndim == 2 else OTF.unsqueeze(1) if OTF.ndim == 3 else OTF
-        
+
         # PyTorch doesn't support interpolation of complex tensors yet
-        OTF_ = self.interp(OTF.real, self.sampling_min) + self.interp(OTF.imag, self.sampling_min)*1j
+        if self.resampling == 'legacy':
+            # The resize maps the centre of the padded grid, (M - 1) / 2, onto the centre of the OTF grid, but the zero lag of the FFT
+            # autocorrelation of an even grid is on pixel M / 2: the static OTF sits D / (2 M) (in pupil separation) off the centre of the
+            # OTF grid, 0.2 pixel for nOtf = 257 and 0.64 for nOtf = 813 with the 320 px pupil (0.2-0.8 % of the PSF, peaks too high)
+            OTF_ = self.interp(OTF.real, self.sampling_min) + self.interp(OTF.imag, self.sampling_min)*1j
+        else:
+            phase_size = phase.shape[-1]
+            OTF_ = self._resample_autocorrelation(OTF.real, phase_size) + self._resample_autocorrelation(OTF.imag, phase_size)*1j
         return OTF_ / OTF_.abs().amax(dim=(-2,-1), keepdim=True) # normalize OTF
+
+
+    def _resample_autocorrelation(self, autocorr: torch.Tensor, phase_size: int) -> torch.Tensor:
+        '''
+        Bilinear resampling of an FFT autocorrelation [..., M, M] of a pupil of phase_size px across D (zero lag on pixel M // 2, the
+        convention of fftshift) onto the OTF grid [..., nOtf, nOtf]: the zero lag on the central pixel nOtf // 2 and the separation step
+        sampling * D / nOtf of the covariance grid (ComputePSD / PSD2PSF), i.e. phase_size * sampling / nOtf pupil pixels per OTF pixel.
+        Scaled by sampling² as the 'legacy' resize (the OTF is normalized afterwards anyway).
+        '''
+        M, n = autocorr.shape[-1], self.nOtf
+        step = phase_size * self.sampling_min / n
+        i = M // 2 + (torch.arange(n, device=autocorr.device, dtype=torch.float64) - n // 2) * step # input pixel of every OTF pixel
+        g = (2.0 * i / (M - 1) - 1.0).to(autocorr.dtype) # grid_sample coordinates (align_corners=True: -1 and 1 at the first and last pixel)
+        g_rows, g_cols = torch.meshgrid(g, g, indexing='ij')
+        batch = autocorr.reshape(-1, 1, M, M)
+        grid  = torch.stack([g_cols, g_rows], dim=-1).unsqueeze(0).expand(batch.shape[0], n, n, 2)
+        out   = torch.nn.functional.grid_sample(batch, grid, mode='bilinear', padding_mode='zeros', align_corners=True)
+        return out.reshape(*autocorr.shape[:-2], n, n) * self.sampling_min**2
     
     
     def ComputeStaticOTF(self, phase: torch.Tensor | None = None) -> torch.Tensor:
@@ -814,12 +886,23 @@ class TipTorch(torch.nn.Module):
                  device: torch.device = torch.device('cpu'),
                  oversampling: int = 1,
                  dtype: torch.dtype = torch.float32,
-                 nTh: int = 0):
-        
+                 nTh: int = 0,
+                 resampling: str = 'exact',
+                 grid_wavelengths: tuple | None = None):
+        '''
+        resampling: 'exact' (default) or 'legacy', how OTF2PSF brings the PSF from the simulation grid to the detector pixels.
+        grid_wavelengths: (min, max) [m], the wavelength range the simulation grid is built for (see InitGrids); by default the range of the
+        config wavelengths. Give the whole spectral range of the instrument when it is simulated in batches or subsets of wavelengths.
+        '''
         super().__init__()
+
+        if resampling not in ('exact', 'legacy'):
+            raise ValueError(f"resampling must be 'exact' or 'legacy', got '{resampling}'")
 
         self.device = device
         self.oversampling = oversampling
+        self.resampling = resampling
+        self.grid_wvl_range = None if grid_wavelengths is None else (float(min(grid_wavelengths)), float(max(grid_wavelengths)))
         # The pupil is a [H, W] mask in the reference orientation (rotated by TipTorch when the pupil angle is not 0), or a generator
         # angle_deg -> [H, W] mask called per observation angle (e.g. an analytic pupil, see PupilVLT)
         self._pupil_generator = pupil if callable(pupil) else None
@@ -1140,8 +1223,8 @@ class TipTorch(torch.nn.Module):
 
 
     def ChromatismPSD(self):
-        N2 = self.IOR_GS_wvl - 1.0 # air refractivity at WFSing wavelength (N ≡ n-1)
-        N1 = self.IOR_src_wvl.view(1, self.N_wvl, 1, 1) - 1.0 # air refractivity at science source wavelength
+        N2 = self.refr_GS_wvl # air refractivity at WFSing wavelength (N ≡ n-1)
+        N1 = self.refr_src_wvl.view(1, self.N_wvl, 1, 1) # air refractivity at science source wavelength
         
         chromatic_PSD = (1.0 - N1/N2)**2 * self.W_atm.unsqueeze(1)
         return chromatic_PSD
@@ -1157,7 +1240,7 @@ class TipTorch(torch.nn.Module):
         src_azimuth = pdims(torch.arctan2(self.src_dirs_y, self.src_dirs_x).flatten(), 2) # [1, 1, N_src]
 
         cos_ang   = torch.cos(torch.arctan2(self.ky_AO, self.kx_AO) - src_azimuth).unsqueeze(1) # [N_src, 1, nOtf_AO_y, nOtf_AO_x]
-        tan_theta = torch.tan((self.IOR_src_wvl - pdims(self.IOR_GS_wvl, 1)) * torch.tan(self.zenith_angle)) # [N_obs, N_wvl]
+        tan_theta = torch.tan((self.refr_src_wvl - pdims(self.refr_GS_wvl, 1)) * torch.tan(self.zenith_angle)) # [N_obs, N_wvl]
         
         return self.W_atm.unsqueeze(1) * ( 2*w*(1.0-torch.cos(2*torch.pi*h*k * pdims(tan_theta, 3) * pdims(cos_ang, 1))) ).sum(dim=-1) * self.mask_corrected_AO
 
@@ -1601,9 +1684,48 @@ class TipTorch(torch.nn.Module):
         ], dim=-1) # Works only for odd number of pixels
     
 
-    def OTF2PSF(self, OTF): 
+    def _detector_sampling_matrix(self) -> torch.Tensor:
+        '''
+        [N_wvl, N_pix, nOtf] matrix A of the inverse Fourier transform from the OTF grid to the detector pixel centres: A @ OTF @ A^T is the
+        PSF at the detector pixels, sf_i (= sampling_factor) grid pixels apart, centred on the optical axis like the grid (the centre of the
+        image, (N_pix - 1) / 2, which falls between two pixels for an even N_pix). The PSF is band-limited (the OTF vanishes beyond the
+        telescope cut-off) and the grid samples it at least at Nyquist, so this is its exact value at the pixel centres; it equals the FFT
+        of the grid wherever a pixel centre falls on a grid pixel. Normalized as torch.fft.ifft2 (1 / nOtf²) times the grid pixels per
+        detector pixel sf_i², so that the flux is preserved. Built in double precision (phases up to ~2 pi nOtf / 4).
+        '''
+        n, n_c = self.nOtf, self.nOtf // 2
+        freq = torch.arange(n, device=self.device, dtype=torch.float64) - n_c # OTF frequency index, 0 at the centre of the grid
+        sf   = self.sampling_factor.reshape(-1).to(torch.float64) # [N_wvl]
+        # Detector pixel centres relative to the optical axis, in grid pixels: [N_wvl, N_pix]
+        x = (torch.arange(self.N_pix, device=self.device, dtype=torch.float64) - (self.N_pix - 1) / 2).unsqueeze(0) * sf.unsqueeze(1)
+        A = torch.exp(2j * torch.pi * x.unsqueeze(-1) * freq / n) * (sf / n).view(-1, 1, 1)
+        return A.to(torch.complex64 if self.is_float else torch.complex128)
+
+
+    def OTF2PSF(self, OTF):
+        '''
+        PSF [N, N_wvl, N_pix, N_pix] on the detector from the OTF [N, N_wvl or 1, nOtf, nOtf] on the simulation grid (Nyquist or finer).
+
+        'exact' resampling (default): the inverse Fourier transform evaluated directly at the detector pixel centres, sampling_factor grid
+        pixels apart at every wavelength (_detector_sampling_matrix). 'legacy': the inverse FFT of the grid cropped to an odd number of grid
+        pixels (nOtfs) and resized bilinearly to N_pix -- the crop sizes round the pixel scale to +-1 / nOtfs, which made the PSF jump
+        (~1.5 % at 64 px) wherever nOtfs changes along the wavelength, and the bilinear interpolation blurs the PSF by an amount that
+        depends on where the pixel centres fall on the grid. 'legacy' is kept to reproduce models fitted with it.
+
+        When the grid is not larger than the image (nOtf <= N_pix: the detector samples at Nyquist or finer, the grid pixels are the
+        detector pixels) there is nothing to resample: both use the centre crop of the FFT, which is exact there and keeps its centring
+        (pixel (N_pix - 1) // 2 for an even N_pix, which TIPTOP's TipTorch backend moves to P3's N_pix // 2).
+        '''
+        if self.resampling == 'legacy' or self.nOtf <= self.N_pix:
+            return self._OTF2PSF_legacy(OTF)
+
+        A = self._cached(('detector sampling', self.N_pix), self._detector_sampling_matrix)
+        return (A @ OTF @ A.transpose(-1, -2)).abs()
+
+
+    def _OTF2PSF_legacy(self, OTF):
         PSF_big = fft.fftshift(fft.ifft2(fft.ifftshift(OTF, dim=(-2,-1))), dim=(-2,-1)).abs()
-        
+
         PSF = []
         for i in range(self.wvl.shape[-1]):
             transform = transforms.CenterCrop((self.nOtfs[i], self.nOtfs[i]))
@@ -1708,6 +1830,9 @@ class TipTorch(torch.nn.Module):
                 is recomputed from the pupil for the new grid. Set to False when the
                 caller will immediately overwrite ``OTF_static`` via
                 ``ComputeStaticOTF(phase)`` — this skips a wasted pupil FFT per batch.
+
+        The simulation grid stays the one of the wavelength range of the model (see InitGrids) when the new wavelengths lie within it, so
+        a wavelength gives the same PSF in any batch or subset; wavelengths outside of the range extend it.
         '''
         self.config['sources_science']['Wavelength'] = wavelengths.view(1,-1) # [nm]
         

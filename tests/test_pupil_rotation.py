@@ -232,9 +232,15 @@ def test_axes_convention():
     model.dx = model.dx * 0 + 3.0
     PSF_dx = model().detach()[0, 0].cpu()
     model.dx = model.dx * 0
-    row0, col0, _, _ = moments(PSF_0)
-    row1, col1, _, _ = moments(PSF_dx)
-    ok = check(abs(row1 - row0 - 3) < 0.3 and abs(col1 - col0) < 0.1, f'dx = +3 px moves the PSF along the rows: ({row0:.2f}, {col0:.2f}) -> ({row1:.2f}, {col1:.2f})')
+    # Centroids of the core (8 px around the peak): half of the flux is in the halo, which the 101 px frame truncates, so the centroid of
+    # the whole frame moves by ~2.7 px only (and by an amount that depends on the halo fraction)
+    def core(P, radius=8):
+        peak = divmod(int(P.argmax()), P.shape[-1])
+        yy, xx = torch.meshgrid(torch.arange(P.shape[0], dtype=P.dtype), torch.arange(P.shape[1], dtype=P.dtype), indexing='ij')
+        return P * (((yy - peak[0])**2 + (xx - peak[1])**2) <= radius**2)
+    row0, col0, _, _ = moments(core(PSF_0))
+    row1, col1, _, _ = moments(core(PSF_dx))
+    ok = check(abs(row1 - row0 - 3) < 0.1 and abs(col1 - col0) < 0.1, f'dx = +3 px moves the PSF core along the rows: ({row0:.2f}, {col0:.2f}) -> ({row1:.2f}, {col1:.2f})')
 
     model.src_dirs_x = model.src_dirs_x * 0 + np.tan(15 / 206265)
     model.src_dirs_y = model.src_dirs_y * 0
