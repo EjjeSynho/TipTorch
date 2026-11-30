@@ -23,7 +23,7 @@ def OptimizePSFModel(
     Optimize PSF model parameters:
       1. L-BFGS first (or BFGS directly if forced)
       2. Retry with BFGS when it stops too early with high loss
-      3. Returns optimized parameter vector and success flag
+      3. Returns optimized parameter vector and success flag (True when the optimizer converged by its own criteria)
     """
     all_params_init = PSF_model.get_param_names()
     optimizable_params_init = PSF_model.get_optimizable_param_names()
@@ -108,10 +108,17 @@ def OptimizePSFModel(
         if best_result is None:
             raise RuntimeError("Optimization did not run any attempts.")
 
-        result  = best_result
-        success = result["fun"] < loss_thresh
-        if not success:
-            print("Warning: Minimization did not converge.")
+        result = best_result
+        # Converged by the optimizer's own criteria: the tolerance was reached (status 0), or the loss can no longer decrease at the floating
+        # point precision (status 2, BFGS 'precision loss'). loss_thresh is an absolute loss scale that depends on the data: it only drives
+        # the L-BFGS -> BFGS retry above, not the verdict
+        status  = int(result.get('status', 0))
+        success = status in (0, 2)
+        if status == 1:
+            print(f"Note: the fit stopped at max_iter={max_iter} before reaching the tolerance (loss {float(result['fun']):.4g}): "
+                  f"more iterations or another repeat may still improve it.")
+        elif not success:
+            print(f"Warning: the fit stopped early: {result.get('message', 'unknown reason')} (loss {float(result['fun']):.4g}).")
 
         _ = PSF_model.inputs_manager.unstack(result.x, include_all=True, update=True)
 

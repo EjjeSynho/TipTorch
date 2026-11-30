@@ -575,7 +575,7 @@ N_src    = ob.N_src
 # Sparse slices are bin sums renormalized to bin averages by Δλ_full / Δλ_sparse = 1 / (channels per bin)
 flux_λ_norm = torch.tensor(1.0 / np.diff(ob.bins_sparse, axis=1).ravel(), dtype=torch.float32)
 
-src_spectra_full   = ob.GetSpectra() # disentangled spectra if available, crude PSF-core estimate otherwise
+src_spectra_full   = ob.GetSpectra().to_numpy().T # [N_src, N_λ]: disentangled spectra if available, crude PSF-core estimate otherwise
 src_spectra_sparse = ob.sources.spectra_sparse_true if ob.sources.spectra_sparse_true is not None else ob.sources.spectra_sparse
 
 HST_weights = np.array([1.0, 1.0, 0.93, 0.82, 1.0])[None, ...] * 2.35  # empirical multiplier

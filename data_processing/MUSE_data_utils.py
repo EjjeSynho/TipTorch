@@ -2174,7 +2174,7 @@ def FetchFromESOarchive(start_time, end_time, minutes_delta=1, verbose=False):
     start_time_str = (start_time - pd.Timedelta(f'{minutes_delta}m')).tz_localize(None).isoformat()
     end_time_str   = (end_time   + pd.Timedelta(f'{minutes_delta}m')).tz_localize(None).isoformat()
 
-    req_str = lambda system: f'http://archive.eso.org/wdb/wdb/asm/{system}_paranal/query?wdbo=csv&start_date={start_time_str}..{end_time_str}'
+    req_str = lambda system: f'https://archive.eso.org/wdb/wdb/asm/{system}_paranal/query?wdbo=csv&start_date={start_time_str}..{end_time_str}'
 
     def GetFromURL(request_URL):
         response = requests.get(request_URL)
@@ -2518,8 +2518,22 @@ def LoadCachedDataMUSE(raw_path, cube_path, cache_path, save_cache=True, device=
     # Spectrally binned MUSE NFM cube
     cube_binned = torch.tensor(data_cache['images']['cube'], dtype=default_torch_type, device=device)
     cube_binned = cube_binned.squeeze() * valid_mask
-    # Correct the total flux in the binned cube to match one in the full MUSE cube
-    cube_binned = cube_binned * (cube_full.sum(axis=0).max() /  cube_binned.sum(axis=0).max())
+    # Every slice of the binned cube is the sum of the full cube over the channels of its bin (GetSpectralCubeAndHeaderData). Each slice
+    # is normalized to the exact sum of the full cube over these channels: a factor of 1 for such caches, the right scale for caches binned
+    # with another convention. A single factor matching the white-light maxima of both cubes instead counted the channels outside the
+    # bins (the ends of the spectrum, the edges of the Na-notch bin) and made every slice ~1.7 % too bright.
+    edges = spectral_bin_edges(λ_bins, λ_full)
+    if len(edges) == cube_binned.shape[0]:
+        channel_totals = cube_full.sum(axis=(1, 2), dtype=np.float64) # the valid mask is already applied to cube_full
+        bin_totals     = np.array([channel_totals[a:b].sum() for a, b in edges])
+        cache_totals   = cube_binned.sum(dim=(-2, -1)).double().cpu().numpy()
+        scale = np.where(cache_totals > 0, bin_totals / np.where(cache_totals > 0, cache_totals, 1.0), 1.0)
+        if verbose and np.abs(scale - 1).max() > 1e-3:
+            print(f"Binned slices rescaled to the full cube over their channels (cache of another convention): x{scale.min():.4g} .. x{scale.max():.4g}")
+        cube_binned = cube_binned * torch.tensor(scale, dtype=cube_binned.dtype, device=cube_binned.device).view(-1, 1, 1)
+    else:
+        print(f"Warning: {cube_binned.shape[0]} binned slices for {len(edges)} bins: the binned cube is scaled to the full one by the white-light maxima.")
+        cube_binned = cube_binned * (cube_full.sum(axis=0).max() / cube_binned.sum(axis=0).max())
 
     # Extract config file and update it
     model_config = InitNFMConfig(data_cache, cube_binned, device=device, convert_config=True, plotting=False)

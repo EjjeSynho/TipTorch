@@ -21,6 +21,8 @@ from pathlib import Path
 from datetime import datetime
 from dataclasses import dataclass
 from matplotlib.colors import LogNorm
+from astropy.io import fits
+from astropy.wcs import WCS, FITSFixedWarning
 
 from data_processing.MUSE_data_utils import GetSpectrum, LoadCachedDataMUSE, detect_flickering_peaks, spectral_outlier_scores, NA_GAP_SLICES
 from data_processing.MUSE_data_utils import detect_bad_voxels, repair_binned_slices, spectral_bin_edges
@@ -60,6 +62,40 @@ class FitWeights:
     unit_flux:  float = 0.2
 
 
+@dataclass
+class PSFCube:
+    """
+    The PSF of one source or field position, as returned by MUSEObservation.GetPSFs().
+
+    data[:, j, i] lies at the pixel (x0 + i, y0 + j) of the science cube (0-based), with (x0, y0) = origin. A source PSF includes the
+    sub-pixel shift fitted by the astrometry, so it is aligned with the data around the source; a PSF at a field position is centred on
+    the central pixel of the stamp.
+    """
+    data:        np.ndarray            # [N_λ, N_pix, N_pix]
+    wavelengths: np.ndarray            # [N_λ], nm
+    origin:      tuple                 # (x0, y0), science-cube pixel of data[:, 0, 0]
+    ID:          Optional[int] = None  # None for a PSF at a field position
+    name:        str = ''
+    normalize:   Optional[str] = 'sum' # 'sum': unit sum per slice, 'peak': unit peak per slice, 'flux': the source in the model field, None: raw
+    unit:        str = ''              # flux unit for normalize='flux', empty otherwise
+    header:      Optional[fits.Header] = None # WCS of the stamp and provenance
+
+    @property
+    def white(self) -> np.ndarray:
+        """ The PSF averaged over wavelength, [N_pix, N_pix]. """
+        return self.data.mean(axis=0)
+
+    def to_hdu(self) -> fits.ImageHDU:
+        return fits.ImageHDU(self.data.astype(np.float32), header=self.header)
+
+    def save(self, path, overwrite: bool = True) -> Path:
+        """ Writes the PSF as a single-extension FITS file. """
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fits.HDUList([fits.PrimaryHDU(), self.to_hdu()]).writeto(path, overwrite=overwrite)
+        return path
+
+
 class MUSEObservation:
     """ Class for simulating and fitting a MUSE NFM observation block (OB). """
     
@@ -90,15 +126,22 @@ class MUSEObservation:
         # Helper function during the fitting
         self.force_positive_coef = lambda x: torch.clamp(-x, min=0).pow(2).mean()
         
-        # Initialize no sources in the OB yet
+        self.verbose = True
+        # Initialize no sources in the OB yet. sources_table is the user-facing catalog: one row per source, indexed by a stable integer
+        # ID (never renumbered), with an optional 'name'. sources (SourcesData) holds what is extracted from the cube for these sources;
+        # it is rebuilt from the catalog whenever the catalog changes (see _ensure_sources)
+        self._next_source_id = 0 # IDs are never reused within a catalog
         self.sources_table = None
         self.sources = None
         self.mask_full = None # full-cube QC mask (1 = good pixel), computed by ExtractSources / _compute_mask_full: bad voxels + bad source peaks
         self.N_src = 0
-        
+        # Sources too close to the edge of the valid field are dropped when their PSF box has more than this fraction of invalid pixels
+        self.max_nan_fraction = 0.7
+
         # The number of λ slices simulated per batch for the full-spectrum simulation
         self.λ_batch_size = 100
-        self.is_disentangled = False # Flag to indicate whether the spectra have been disentangled via simulation or not
+        # Whether the '*_true' spectra come from disentangling with the current PSF model and sources ('sparse' / 'full' regime)
+        self._disentangled = {'sparse': False, 'full': False}
         self.bg_prior = None
         
         self.PSF_model = None
@@ -136,8 +179,24 @@ class MUSEObservation:
         self.simulated_sparse = None # stores simulated field
         self.simulated_full   = None # stores simulated field for the full MUSE-NFM spectrum
         self.calibrator       = None # NFMCalibrator / NFMFactorCalibrator (load_NFM_calibrator) used to initialize / fine-tune the physical model
-        
-        
+        self._calibrator_path = None
+        # The sources (ID, x_peak, y_peak) the PSF model was built for: when they differ from the extracted sources, the model is rebuilt
+        self._model_sources = None
+        self.fit_history = [] # one entry per FitPSFModel() call since the model was built from the calibrator prediction
+        # The stamp fraction of the on-axis PSF at the spline nodes: normalizes the stamp PSFs to unit total flux (see _unit_flux_factor)
+        self.stamp_fraction_ctrl = None
+
+
+    @property
+    def is_disentangled(self) -> bool:
+        """ True if the spectra of the sparse or full regime were disentangled with the current PSF model and sources. """
+        return any(self._disentangled.values())
+
+    @is_disentangled.setter
+    def is_disentangled(self, value: bool) -> None:
+        self._disentangled = {'sparse': bool(value), 'full': bool(value)}
+
+
 
     def _load_data(self):
         ''' Loads OB related parameters and data cubes. '''
@@ -185,6 +244,10 @@ class MUSEObservation:
         self.λ_sparse = λ_sparse
         self.λ_bins   = λ_bins
         self.stat_unit = spectral_info["stat_unit"]
+
+        # Headers of the reduced cube (only the headers are read): the primary one for the observation info, the DATA one for the WCS and units
+        self.primary_header, self.cube_header = self._read_cube_headers(self.cube_path)
+        self.flux_unit = self.cube_header.get('BUNIT', '10**(-20)*erg/s/cm**2/Angstrom') if self.cube_header is not None else ''
         
         # Constant flux background wthin the field
         self.background_sparse = torch.zeros([self.N_wvl], device=self.device)
@@ -202,6 +265,34 @@ class MUSEObservation:
 
         if self.bad_voxel_params is not None:
             self._mask_bad_voxels()
+
+
+    @staticmethod
+    def _read_cube_headers(cube_path) -> tuple[Optional[fits.Header], Optional[fits.Header]]:
+        """ Primary and DATA headers of the reduced cube, or None where they cannot be read. """
+        if cube_path is None:
+            return None, None
+        try:
+            with fits.open(cube_path) as hdul:
+                primary = hdul[0].header.copy()
+                data    = (hdul['DATA'] if 'DATA' in hdul else hdul[1]).header.copy()
+            return primary, data
+        except Exception as e:
+            warnings.warn(f"Could not read the headers of '{cube_path}': {e}. The exported products will have no sky coordinates.")
+            return None, None
+
+
+    def _celestial_wcs(self) -> Optional[WCS]:
+        """ The celestial WCS of the science cube, None if the cube has none. """
+        if self.cube_header is None:
+            return None
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', FITSFixedWarning)
+            try:
+                wcs = WCS(self.cube_header)
+            except Exception:
+                return None
+        return wcs.celestial if wcs.has_celestial else None
 
 
     def _mask_bad_voxels(self, verbose: bool = True) -> None:
@@ -354,8 +445,8 @@ class MUSEObservation:
             Additional empirical standard-deviation floor in DATA units.
         variance_scale : float
             Multiplicative correction applied to pipeline standard deviations.
-        protected_source_ids : int or sequence of int, optional
-            Source IDs known to be astrophysical. Their candidates are reported
+        protected_source_ids : int, str or a sequence of them, optional
+            IDs or names of sources known to be astrophysical. Their candidates are reported
             as ``protected`` but are never automatically masked or removed.
         detection_fraction_threshold : float
             A source is a hot-pixel detection if its automatically classified
@@ -394,30 +485,16 @@ class MUSEObservation:
             raise ValueError("High-confidence thresholds cannot be lower than ordinary thresholds.")
 
         using_source_table = coordinates is None
-        
-        if protected_source_ids is None:
-            protected_source_ids = set()
-        elif isinstance(protected_source_ids, (int, np.integer)):
-            protected_source_ids = {int(protected_source_ids)}
-        else:
-            protected_source_ids = {int(i) for i in protected_source_ids}
 
         if using_source_table:
             if self.sources_table is None or len(self.sources_table) == 0:
                 raise ValueError("No candidate coordinates are available. Run DetectSources() or pass coordinates explicitly.")
-            
+
             coordinates_np = self.sources_table[["x_peak", "y_peak"]].to_numpy(dtype=float)
-            
-            try:
-                coordinate_ids = self.sources_table.index.to_numpy(dtype=int)
-            except (TypeError, ValueError) as exc:
-                raise ValueError("sources_table must use integer source IDs as its index.") from exc
-            
-            invalid_protected_ids = protected_source_ids - set(coordinate_ids.tolist())
-            
-            if invalid_protected_ids:
-                raise ValueError(f"protected_source_ids are not present in sources_table: {sorted(invalid_protected_ids)}")
-            
+            coordinate_ids = self.sources_table.index.to_numpy(dtype=int)
+            # Source IDs or names, resolved against the catalog (an unknown one raises a KeyError)
+            protected_source_ids = set() if protected_source_ids is None else set(self._resolve_ids(protected_source_ids))
+
         else:
             coordinates_np = np.asarray(coordinates, dtype=float)
             
@@ -429,10 +506,11 @@ class MUSEObservation:
             
             if filter_sources:
                 raise ValueError("filter_sources=True requires coordinates=None so rows map to sources_table.")
-            
-            if protected_source_ids:
+
+            if protected_source_ids is not None:
                 raise ValueError("protected_source_ids requires coordinates=None.")
-                
+
+            protected_source_ids = set()
             coordinate_ids = np.full(len(coordinates_np), -1, dtype=int)
 
         n_wvl, height, width = self.cube_full.shape
@@ -653,7 +731,7 @@ class MUSEObservation:
         Na_mask[:, NA_GAP_SLICES[0]:NA_GAP_SLICES[1]] = True
 
         if len(valid_ids) < N_src:
-            skipped = [int(self.sources.table.index[i]) for i in range(N_src) if i not in valid_ids]
+            skipped = [self._label(self.sources.table['ID'].iloc[i]) for i in range(N_src) if i not in valid_ids]
             warnings.warn(f"Flicker detection skipped for sources {skipped}: their {box_size}x{box_size} ROI in the full cube is mostly NaN.")
 
         if len(valid_ids) == 0:
@@ -739,28 +817,352 @@ class MUSEObservation:
         # Contains the spectrum per source AVERAGED across the PSF core pixels. The core mask here must match EXACTLY the one
         # used for the flux normalization factor estimation later
         N_src = len(sources_table)
+        # GetSpectrum takes the first two entries of a row as (x, y): pass the coordinates alone, whatever the column order of the table
+        coords = sources_table[['x_peak', 'y_peak']].to_numpy(dtype=float)
         # This one is stored in RAM to save VRAM since it's only used for visualization and evaluation
-        spectra_full = [GetSpectrum(cube_full, sources_table.iloc[i], radius=self.flux_core_radius, mask_type='square') for i in range(N_src)]
+        spectra_full = [GetSpectrum(cube_full, coords[i], radius=self.flux_core_radius, mask_type='square') for i in range(N_src)]
         spectra_full = np.stack(spectra_full, axis=0)
         spectra_full = torch.tensor(spectra_full, device='cpu', dtype=torch.float32)
         # This one is stored in VRAM since it's used for fitting and needs to be on the same device as the model
-        spectra_sparse = [GetSpectrum(cube_sparse, sources_table.iloc[i], radius=self.flux_core_radius, mask_type='square') for i in range(N_src)]
+        spectra_sparse = [GetSpectrum(cube_sparse, coords[i], radius=self.flux_core_radius, mask_type='square') for i in range(N_src)]
         spectra_sparse = torch.stack(spectra_sparse, dim=0)
         
         return spectra_sparse, spectra_full
 
 
+    # ------------------------------------------------------------------------------------------------------------------------------------
+    # Sources catalog
+    # ------------------------------------------------------------------------------------------------------------------------------------
+    @property
+    def sources_table(self) -> Optional[pd.DataFrame]:
+        """
+        The catalog of sources: one row per source, indexed by a stable integer 'ID' (IDs are never renumbered or reused), with the columns
+        'x_peak', 'y_peak' (pixels of the science cube, 0-based), 'peak_value' (brightness in the detection image), 'weight' (relative
+        contribution to the PSF fit, 0 = simulated but not fitted) and 'name' (optional label, unique). It can be edited in place
+        (e.g. ob.sources_table.loc[3, 'weight'] = 0) or replaced: the extracted data and the PSF model follow on next use.
+        """
+        return self._sources_table
+
+
+    @sources_table.setter
+    def sources_table(self, table: Optional[pd.DataFrame]) -> None:
+        self._sources_table = None if table is None else self._normalize_catalog(table)
+
+
+    def _normalize_catalog(self, table: pd.DataFrame) -> pd.DataFrame:
+        """ Validates a catalog and completes its optional columns (see sources_table). """
+        table = table.copy()
+        if 'ID' in table.columns:
+            table = table.set_index('ID')
+        table = table.drop(columns=['src_id'], errors='ignore')
+
+        missing = {'x_peak', 'y_peak'} - set(table.columns)
+        if missing:
+            raise ValueError(f"The sources table needs the columns {sorted(missing)}.")
+        try:
+            ids = table.index.to_numpy().astype(int)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Source IDs (the index of sources_table) must be integers: put labels in the 'name' column.") from exc
+        repeated = pd.Series(ids)[pd.Series(ids).duplicated()]
+        if len(repeated):
+            raise ValueError(f"Source IDs must be unique, repeated: {sorted(set(repeated.tolist()))}.")
+        table.index = pd.Index(ids, name='ID')
+
+        table['name'] = table['name'].fillna('').astype(str) if 'name' in table.columns else ''
+        names = table.loc[table['name'] != '', 'name']
+        if names.duplicated().any():
+            raise ValueError(f"Source names must be unique, repeated: {sorted(set(names[names.duplicated()]))}.")
+
+        if 'weight' not in table.columns:
+            table['weight'] = 1.0
+        if 'peak_value' not in table.columns:
+            # Brightness in the detection image (the white-light sparse cube), as measured by DetectSources()
+            white = torch.nan_to_num(self.cube_sparse).sum(dim=0).cpu().numpy()
+            xs = np.clip(np.rint(table['x_peak'].to_numpy(float)).astype(int), 0, white.shape[1] - 1)
+            ys = np.clip(np.rint(table['y_peak'].to_numpy(float)).astype(int), 0, white.shape[0] - 1)
+            table['peak_value'] = white[ys, xs]
+
+        # x_peak, y_peak first: some helpers read a row's first two entries as the position
+        first = ['x_peak', 'y_peak', 'peak_value', 'weight', 'name']
+        table = table[first + [c for c in table.columns if c not in first]]
+
+        if len(ids):
+            self._next_source_id = max(self._next_source_id, int(ids.max()) + 1)
+        return table
+
+
+    def _resolve_ids(self, src=None) -> list[int]:
+        """ Source IDs from an ID, a name, or a list of them; None selects all the sources of the catalog. """
+        table = self.sources_table
+        if table is None or len(table) == 0:
+            raise ValueError("There are no sources: run DetectSources() or AddSources() first.")
+        if src is None:
+            return table.index.tolist()
+
+        ids = []
+        for item in ([src] if self._is_single(src) else list(src)):
+            if isinstance(item, str):
+                match = table.index[table['name'] == item]
+                if len(match) == 0:
+                    known = [n for n in table['name'] if n]
+                    raise KeyError(f"No source named '{item}'. Named sources: {known if known else 'none'}.")
+                ids.append(int(match[0]))
+            else:
+                if int(item) not in table.index:
+                    raise KeyError(f"No source with ID {item}. IDs in the catalog: {table.index.tolist()}.")
+                ids.append(int(item))
+        return ids
+
+
+    @staticmethod
+    def _is_single(src) -> bool:
+        """ True for a single source ID or name, False for a list of them (or None). """
+        return isinstance(src, (str, int, np.integer))
+
+
+    def _positions(self, ids: list[int]) -> list[int]:
+        """ Positions of the sources 'ids' in the extracted sources (rows of self.sources and of the PSF model). """
+        lookup = {int(ID): i for i, ID in enumerate(self.sources.table['ID'])}
+        missing = [ID for ID in ids if ID not in lookup]
+        if missing:
+            raise KeyError(f"Sources {missing} are not in the extracted sources.")
+        return [lookup[ID] for ID in ids]
+
+
+    def _label(self, ID) -> str:
+        """ The name of a source if it has one, its ID otherwise. """
+        table = self.sources_table
+        if table is not None and ID in table.index and table.at[ID, 'name']:
+            return table.at[ID, 'name']
+        return str(ID)
+
+
+    @staticmethod
+    def _source_geometry(table: pd.DataFrame) -> pd.DataFrame:
+        """ (ID, x_peak, y_peak) of a table with an 'ID' column: what the extracted data and the PSF model depend on. """
+        return table[['ID', 'x_peak', 'y_peak']].reset_index(drop=True).copy()
+
+
+    @staticmethod
+    def _same_geometry(a: Optional[pd.DataFrame], b: Optional[pd.DataFrame]) -> bool:
+        if a is None or b is None or len(a) != len(b):
+            return False
+        return (
+            np.array_equal(a['ID'].to_numpy(dtype=int), b['ID'].to_numpy(dtype=int))
+            and np.allclose(a['x_peak'].to_numpy(dtype=float), b['x_peak'].to_numpy(dtype=float))
+            and np.allclose(a['y_peak'].to_numpy(dtype=float), b['y_peak'].to_numpy(dtype=float))
+        )
+
+
+    def DetectSources(self, nsigma=35, threshold='auto', filter_hot_pixels=True, verbose=False):
+        """
+        Detects point sources in the white-light image of the sparse cube and replaces the catalog (sources_table) with them, sorted by
+        brightness, with the IDs 0, 1, ... Detections explained by hot pixels are removed when filter_hot_pixels is set (their IDs are not
+        reused). TipTorch's detection is basic: a catalog from a dedicated tool can be assigned to sources_table instead.
+        """
+        table = DetectSources(
+            self.cube_sparse,
+            threshold = threshold,
+            nsigma = nsigma,
+            box_size = 11,
+            sort_by_brightness = True,
+            weight_from_flux = False,
+            verbose = verbose
+        )
+        self._next_source_id = 0 # a new catalog starts again from 0
+        self.sources_table = table
+
+        # Hot pixels are sometimes detected as sources. Filter them out
+        if filter_hot_pixels and len(self.sources_table) > 0:
+            _ = self.FilterHotPixels(filter_sources=True, verbose=verbose)
+            if len(self.sources_table) == 0:
+                warnings.warn("All detected sources were removed as hot pixels: check hot_pixel_table or use filter_hot_pixels=False.")
+
+        elif len(self.sources_table) == 0:
+            warnings.warn("No sources detected: lower nsigma / threshold or add the sources with AddSources().")
+
+        if self.verbose and len(self.sources_table) > 0:
+            print(f"Detected {len(self.sources_table)} sources, IDs {self.sources_table.index.tolist()}.")
+
+
+    def AddSources(
+        self,
+        sources_coords: list | np.ndarray | tuple,
+        weights: float | list | np.ndarray | None = None,
+        names:   str | list | None = None,
+        fit:     bool | list | None = None,
+    ) -> list[int]:
+        """
+        Adds sources to the catalog and returns their IDs.
+
+        Parameters
+        ----------
+        sources_coords : [[x, y], ...] or [x, y]
+            Positions in pixels of the science cube (0-based), as x_peak / y_peak in sources_table.
+        names : str or list of str, optional
+            Labels, unique in the catalog. Every method accepts a name wherever it accepts an ID.
+        fit : bool or list of bool, optional
+            False adds the source to the simulation only (weight 0): the PSF is fitted on the other sources and extrapolated to it, as for
+            a science target. True, the default, uses it in the PSF fit as well.
+        weights : float or list, optional
+            Relative contributions to the PSF fit, instead of fit (0 excludes a source). Default 1, as for the detected sources.
+        """
+        coords = np.asarray(sources_coords, dtype=float)
+        if coords.ndim == 1:
+            coords = coords[np.newaxis, :]
+        if coords.ndim != 2 or coords.shape[1] != 2:
+            raise ValueError("sources_coords must be [x, y] or [[x0, y0], [x1, y1], ...].")
+        N = len(coords)
+
+        if fit is not None:
+            if weights is not None:
+                raise ValueError("Give either fit or weights, not both.")
+            weights = np.where(np.broadcast_to(np.asarray(fit, dtype=bool), (N,)), 1.0, 0.0)
+
+        names = [''] * N if names is None else ([names] if isinstance(names, str) else list(names))
+        if len(names) != N:
+            raise ValueError(f"{len(names)} names for {N} sources.")
+
+        new = AddSources(self.cube_sparse, coords, None, weights=weights, weight_from_flux=False)
+        new.index = pd.Index(np.arange(self._next_source_id, self._next_source_id + N), name='ID')
+        new['name'] = [str(n) for n in names]
+
+        if self.sources_table is None or len(self.sources_table) == 0:
+            self.sources_table = new
+        else:
+            self.sources_table = pd.concat([self.sources_table, new])
+        return new.index.tolist()
+
+
+    def NameSources(self, names: dict) -> None:
+        """ Sets source names: {ID or current name: new name}. Names must be unique; '' removes a name. """
+        table = self.sources_table.copy()
+        for src, name in names.items():
+            table.loc[self._resolve_ids(src)[0], 'name'] = str(name)
+        self.sources_table = table
+
+
+    def DeleteSources(self, src_ids) -> None:
+        """
+        Removes sources from the catalog, by ID or name (one or a list). The other sources keep their IDs. The extracted data and the PSF
+        model follow on next use, keeping the fitted PSF.
+        """
+        self.sources_table = self.sources_table.drop(index=self._resolve_ids(src_ids))
+
+
+    def ExtractSources(self, verbose=False, max_nan_fraction=None):
+        '''
+        Extracts what the simulation needs for every source of the catalog: its image box, an initial spectrum (from the PSF core) and the
+        QC mask. It runs automatically whenever the catalog changes. Sources whose box has more than max_nan_fraction of invalid pixels
+        (the edge of the valid field) are dropped from the catalog; None takes self.max_nan_fraction.
+        '''
+        if self.sources_table is None or len(self.sources_table) == 0:
+            raise ValueError("There are no sources: run DetectSources() or AddSources() first.")
+        max_nan_fraction = self.max_nan_fraction if max_nan_fraction is None else max_nan_fraction
+
+        catalog = self.sources_table.reset_index()
+        catalog = catalog[[c for c in catalog.columns if c != 'ID'] + ['ID']] # keep x_peak, y_peak as the first two columns
+
+        srcs_image_data = ExtractSourceImages(self.cube_sparse, catalog, box_size=self.PSF_size, filter_sources=True, max_nan_fraction=max_nan_fraction, debug_draw=False)
+        extracted_table = srcs_image_data["src_data"]
+
+        kept    = set(extracted_table['ID'].tolist())
+        dropped = [self._label(ID) for ID in catalog['ID'] if ID not in kept]
+        if len(extracted_table) == 0:
+            raise ValueError(f"All sources are too close to the edge of the valid field (more than {max_nan_fraction:.0%} of their {self.PSF_size}-pixel box is outside it).")
+
+        # Initial guess for sources spectra, which doesn't account for overlaps or artifacts
+        spectra_sparse, spectra_full = self.ExtractSpectraFromCore(extracted_table, self.cube_sparse, self.cube_full)
+        # These are the sources which are included in the model
+        self.sources = SourcesData(
+            table          = extracted_table,
+            imgs_sparse    = srcs_image_data["src_images"],
+            slices_local   = srcs_image_data["ROI_local"],
+            slices_global  = srcs_image_data["ROI_global"],
+            spectra_full   = spectra_full, # these spectra are initial guesses
+            spectra_sparse = spectra_sparse,
+        )
+        self.N_src = len(self.sources)
+        # The catalog keeps only the extracted sources, so that both describe the same set
+        self.sources_table = self.sources.table.drop(columns='src_id').set_index('ID')
+        # Simulated fields, background and disentangled spectra belong to the previous set of sources
+        self._reset_simulation_products()
+
+        if dropped:
+            warnings.warn(f"Sources {dropped} are too close to the edge of the valid field and were removed from the catalog "
+                          f"(more than {max_nan_fraction:.0%} of their {self.PSF_size}-pixel box is outside it).")
+        if verbose:
+            print(f"Extracted {self.N_src} source{'s' if self.N_src != 1 else ''}, IDs {self.sources_table.index.tolist()}.")
+
+        # The mask that mask out overexposed and underexposed pixels. If it fails, the sources are discarded too: otherwise the
+        # object is left half-initialised (sources without a mask)
+        try:
+            self._compute_mask_full()
+        except Exception:
+            self.sources, self.N_src, self.mask_full = None, 0, None
+            raise
+
+
+    def _ensure_sources(self) -> SourcesData:
+        """
+        Makes the extracted sources (self.sources) match the catalog (self.sources_table), however the catalog was changed: through
+        DetectSources / AddSources / DeleteSources, an assignment or an in-place edit. A new, deleted or moved source triggers a new
+        extraction; a new name or weight is copied over.
+        """
+        if self.sources_table is None or len(self.sources_table) == 0:
+            raise ValueError("There are no sources: run DetectSources() or AddSources() first.")
+        self.sources_table = self.sources_table # re-validates in-place edits (unique IDs and names, missing columns)
+
+        catalog = self._source_geometry(self.sources_table.reset_index())
+        if self.sources is None or not self._same_geometry(catalog, self._source_geometry(self.sources.table)):
+            self.ExtractSources(verbose=self.verbose)
+        else:
+            for column in ('name', 'weight', 'peak_value'):
+                self.sources.table[column] = self.sources_table[column].to_numpy()
+            if self.mask_full is None:
+                self._compute_mask_full() # sources set without ExtractSources() (e.g. a state whose mask could not be recomputed)
+        return self.sources
+
+
+    def _reset_simulation_products(self) -> None:
+        """ Forgets the simulated fields, the background and the disentangling status: they belong to another model or set of sources. """
+        self.simulated_sparse  = None
+        self.simulated_full    = None
+        self.background_sparse = torch.zeros([self.N_wvl], device=self.device)
+        self.background_full   = torch.zeros([self.N_wvl_full], device='cpu')
+        self._disentangled     = {'sparse': False, 'full': False}
+
+
+    # ------------------------------------------------------------------------------------------------------------------------------------
+    # PSF model
+    # ------------------------------------------------------------------------------------------------------------------------------------
+    def _load_calibrator(self, path: str | Path | None = None):
+        """ Loads the calibrator bundle 'path'; with None, keeps the calibrator already loaded or loads the installed NFM bundle. """
+        if path is None:
+            if self.calibrator is not None:
+                return self.calibrator
+            path = WEIGHTS_FOLDER / 'NFM_calibrator/NFM_calibrator_bundle.pth'
+        self.calibrator = load_NFM_calibrator(path, device=self.device) # direct or factor, from the bundle
+        self._calibrator_path = Path(path)
+        return self.calibrator
+
+
     def InitSimulation(self, path_to_calibrator: str|Path|None = None) -> None:
-        if self.sources is None:
-            # raise ValueError("Sources table must be initialized before initializing the PSF model. Please (re-)run ExtractSources() or AddSources() first.")
-            self.ExtractSources(verbose=True, max_nan_fraction=0.7)
-        elif getattr(self, 'mask_full', None) is None:
-            self._compute_mask_full() # sources set without ExtractSources() (e.g. after a failed extraction)
-        
+        """
+        Builds the PSF model for the current sources and sets it to the calibrator prediction from the OB telemetry.
+
+        Every method that needs the model builds it on first use, so call this only to choose another calibrator bundle or to start again
+        from the prediction: it discards the fitted parameters. When the sources change, the model is rebuilt automatically and keeps the
+        fitted PSF (see _rebuild_PSF_model).
+
+        path_to_calibrator: a calibrator bundle; None reuses the calibrator already loaded, or loads the installed NFM bundle.
+        """
+        self._ensure_sources()
+
         # The model config is also updated to simulate only sparse λs
         self.model_config['sources_science']['Wavelength'] = torch.tensor(self.λ_sparse, device=self.device, dtype=torch.float32) * 1e-9 #[m]
         self.model_config['NumberSources'] = len(self.sources)
-        
+
         if not isinstance(self.model_config['telescope']['PupilAngle'], torch.Tensor):
             self.model_config['telescope']['PupilAngle'] = torch.tensor(self.model_config['telescope']['PupilAngle'], device=self.device)
 
@@ -768,10 +1170,7 @@ class MUSEObservation:
             self.AddSourcesToModelConfig()
             # The calibrator gives the initial guess of the PSF model parameters. It is loaded first: the PSF model is built in the jitter / wing
             # regime the calibrator was trained in (model_flags of the bundle), otherwise its predictions of that regime would be dropped
-            if path_to_calibrator is None:
-                path_to_calibrator = WEIGHTS_FOLDER / 'NFM_calibrator/NFM_calibrator_bundle.pth'
-
-            self.calibrator = load_NFM_calibrator(path_to_calibrator, device=self.device) # direct or factor, from the bundle
+            self._load_calibrator(path_to_calibrator)
             flags = self.calibrator.model_flags
 
             self.PSF_model = PSFModelNFM(
@@ -797,7 +1196,7 @@ class MUSEObservation:
             # Disable optimization of some variables
             self.PSF_model.inputs_manager.set_optimizable('bg_ctrl',  False)
             self.PSF_model.inputs_manager.set_optimizable('wind_dir', False)
-        
+
         elif self.model_type == 'psfao':
             self.AddSourcesToModelConfig()
             # Initialize the PSF model
@@ -815,7 +1214,7 @@ class MUSEObservation:
                 num_λ_slices    = len(self.λ_full)
             )
             self.PSF_model.inputs_manager.set_optimizable('bg_ctrl', False)
-        
+
         elif self.model_type == 'moffat':
             self.PSF_model = MoffatPSFModelNFM(
                 self.model_config,
@@ -826,241 +1225,201 @@ class MUSEObservation:
                 num_λ_slices   = len(self.λ_full)
             )
             self.PSF_model.inputs_manager.set_optimizable('bg_ctrl',  False)
-            
+
         elif self.model_type == 'gaussian':
             raise NotImplementedError("Gaussian PSF model is not implemented yet. Please use 'TipTorch' or 'Moffat' as the model type.")
         else:
             raise ValueError(f"Invalid model type: {self.model_type}. Supported types are: 'TipTorch', 'PSFAO', 'Moffat', 'Gaussian'.")
-        
+
         self._update_flux_norm() # Update the flux normalization factor based on the initial guess for the PSF shape
 
-
-    def _invalidate_sources_state(self, reason: str):
-        """Reset extracted SourcesData / N_src when the raw sources_table changes,
-        keeping the two collections in sync. Warns if a PSF model was already built."""
-        import warnings
-        if self.sources is not None:
-            self.sources = None
-            self.N_src = 0
-            if self.PSF_model is not None:
-                warnings.warn(
-                    f"{reason}: extracted sources and PSF model are now stale. Re-run ExtractSources() and InitSimulation()."
-                )
-            else:
-                warnings.warn(f"{reason}: previously extracted sources have been discarded. Re-run ExtractSources().")
+        self._model_sources = self._source_geometry(self.sources.table)
+        self.fit_history = []
+        self._reset_simulation_products()
 
 
-    def DetectSources(self, nsigma=35, threshold='auto', filter_hot_pixels=True, verbose=False):
-        # Simple sources detector function. For now, make sure that only point sources are included. This function also defines the
-        # order in which sources are indexed ad processed later, so it's important to use it before extracting the source images
-        # and spectra. The order can be defined by the brightness of the sources in the descending order
-        self.sources_table = DetectSources(
-            self.cube_sparse,
-            threshold = threshold,
-            nsigma = nsigma,
-            box_size = 11,
-            sort_by_brightness = True,
-            weight_from_flux = False,
-            verbose = verbose
-        )
-        
-        # Hot pixels are sometimes detected as sources. Filter them out
-        if filter_hot_pixels and len(self.sources_table) > 0:
-            _ = self.FilterHotPixels(filter_sources=True, verbose=verbose)
-            if len(self.sources_table) == 0:
-                warnings.warn("All detected sources were removed as hot pixels: check hot_pixel_table or use filter_hot_pixels=False.")
-
-        elif len(self.sources_table) == 0:
-            warnings.warn("No sources detected: lower nsigma / threshold or add the sources with AddSources().")
-        # Detection replaces the raw table, so any previously extracted sources become stale.
-        self._invalidate_sources_state("DetectSources() replaced the raw sources_table")
+    def _ensure_model(self):
+        """ Builds the PSF model on first use and rebuilds it when the sources changed, keeping the fitted PSF. """
+        self._ensure_sources()
+        if self.PSF_model is None:
+            self.InitSimulation()
+        elif not self._same_geometry(self._model_sources, self._source_geometry(self.sources.table)):
+            self._rebuild_PSF_model()
+        return self.PSF_model
 
 
-    def AddSources(self, sources_coords: list | np.ndarray | tuple, weights: float | int | list | np.ndarray = 0.0):
+    def _rebuild_PSF_model(self) -> None:
         """
-        Add source(s) manually to the sources table.
-
-        If some sources are missing from automatic detection, they can be added manually
-        by providing their coordinates in the same format as the sources dataframe.
-        New rows in the raw table must be re-extracted before they can be used by the model.
-
-        Parameters
-        ----------
-        sources_coords : list, np.ndarray, or tuple
-            Coordinates of sources to add.
-        weights : float, int, list, or np.ndarray, optional
-            Weights for the sources. Default is 0.0.
+        Rebuilds the PSF model for a changed set of sources, keeping what was fitted. The shared parameters (r0, LO aberrations, jitter,
+        the flux and crop-factor splines, ...) are copied from the old model; the per-source ones (astrometry, F_norm) are copied for the
+        sources still there (same ID and position). A new source starts with no astrometric shift and the median F_norm of the kept
+        sources; the source directions come from the new positions.
         """
-        self.sources_table = AddSources(
-            self.cube_sparse,
-            sources_coords,
-            self.sources_table,
-            weights=weights,
-            weight_from_flux=False
-        )
-        self._invalidate_sources_state("AddSources() modified the raw sources_table")
-
-
-    def DeleteSources(self, src_ids):
-        """
-        Delete source(s) by ID in-place.
-
-        Sources are always removed from the raw sources_table. When called after
-        ExtractSources(), the corresponding entries are also removed from the
-        extracted SourcesData and N_src is updated (since both collections are
-        kept row-aligned by ExtractSources, IDs refer to the same rows in both).
-        If a PSF model has already been initialized, a warning is issued and
-        InitSimulation() must be re-run afterward.
-
-        Parameters
-        ----------
-        src_ids : int or list of int
-            Source ID(s) to delete, using the current indexing shown by DisplaySources().
-        """
-        import warnings
-
-        if isinstance(src_ids, (int, np.integer)):
-            src_ids = [int(src_ids)]
-        else:
-            src_ids = [int(i) for i in src_ids]
-
-        if self.sources is None and self.sources_table is None:
-            raise ValueError("No sources to delete. Run DetectSources() or AddSources() first.")
-
-        # Validate against the raw sources_table (the authoritative index space).
-        # After ExtractSources(), sources_table and sources.table are aligned row-by-row,
-        # so the same integer positions apply to both collections.
-        if self.sources_table is not None:
-            valid   = [i for i in src_ids if i in self.sources_table.index]
-            invalid = [i for i in src_ids if i not in self.sources_table.index]
-        else:
-            valid   = [i for i in src_ids if 0 <= i < len(self.sources)]
-            invalid = [i for i in src_ids if i < 0 or i >= len(self.sources)]
-
-        if invalid:
-            warnings.warn(f"Source IDs not found and will be skipped: {invalid}")
-        if not valid:
+        managers = getattr(self.PSF_model.inputs_manager, 'input_managers', {})
+        if not {'shared', 'per_src'} <= set(managers):
+            warnings.warn("The sources changed: the PSF model is rebuilt from the calibrator prediction, its parameters can't be mapped to the new sources.")
+            self.InitSimulation()
             return
 
-        if self.sources_table is not None:
-            self.sources_table = self.sources_table.drop(index=valid).reset_index(drop=True)
-            self.sources_table.index.name = 'ID'
+        old_sources = self._model_sources
+        shared  = {name: managers['shared'].get_value(name).detach().clone() for name in managers['shared'].parameters}
+        per_src = {name: managers['per_src'].get_value(name).detach().clone() for name in managers['per_src'].parameters
+                   if name not in ('src_dirs_x', 'src_dirs_y')} # the directions follow the new positions
+        fit_history    = list(self.fit_history)
+        stamp_fraction = self.stamp_fraction_ctrl
 
-        if self.sources is not None:
-            # sources.delete uses positional indexing; positions match the raw table row order.
-            self.sources.delete(valid)
-            self.N_src = len(self.sources)
-            if self.PSF_model is not None:
-                warnings.warn("Sources deleted after PSF model initialization. Please re-run InitSimulation() to rebuild the model.")
+        self.InitSimulation() # same calibrator, new sources
 
+        new_managers = self.PSF_model.inputs_manager.input_managers
+        not_kept = []
+        # A fit can leave an entry squeezed (unstacking drops width-1 dimensions, e.g. F_norm [N, 1] -> [N]): the values are matched by
+        # their number and take the layout of the new model
+        for name, value in shared.items():
+            if name in new_managers['shared'].parameters and new_managers['shared'].get_value(name).numel() == value.numel():
+                new_value = new_managers['shared'].get_value(name)
+                new_managers['shared'].parameters[name].value = value.to(new_value).reshape(new_value.shape)
+            else:
+                not_kept.append(name)
 
-    def ExtractSources(self, verbose=False, max_nan_fraction=0.3):
-        ''' Extract separate source images + other auxilliary data. It's necessary for later fitting and performance evaluation '''
-        # Filtering means, that the sources on the edge of the filed will be removed since they don't have enough pixels
-        srcs_image_data = ExtractSourceImages(self.cube_sparse, self.sources_table, box_size=self.PSF_size, filter_sources=True, max_nan_fraction=max_nan_fraction, debug_draw=False)
-        # Extract spectra from the PSF core for each filtered source
-        extracted_table = srcs_image_data["src_data"]
-        # ExtractSourceImages() can remove sources that are too close to the edge of the field, so we need to keep track of how many sources were filtered out
-        N_filtered = len(self.sources_table) - len(extracted_table)
-        
-        # Initial guess for sources spectra, which doesn't account for overlaps or artifacts
-        spectra_sparse, spectra_full = self.ExtractSpectraFromCore(extracted_table, self.cube_sparse, self.cube_full)
-        # These are the sources which are included in the model
-        self.sources = SourcesData(
-            table          = extracted_table,
-            imgs_sparse    = srcs_image_data["src_images"],
-            slices_local   = srcs_image_data["ROI_local"],
-            slices_global  = srcs_image_data["ROI_global"],
-            spectra_full   = spectra_full, # these spectra are initial guesses
-            spectra_sparse = spectra_sparse,
-        )
-        self.N_src = len(self.sources)
-                
-        # Keep sources_table in sync with the extracted SourcesData: edge-filtered sources
-        # are dropped from the raw table so both collections describe the same set of sources.
-        self.sources_table = self.sources.table.copy()
-        self.sources_table.index.name = 'ID'
+        # The sources of both models: same ID and same position
+        old_rows = {int(ID): (i, x, y) for i, (ID, x, y) in enumerate(old_sources[['ID', 'x_peak', 'y_peak']].itertuples(index=False))}
+        new_idx, old_idx, added = [], [], []
+        for i, (ID, x, y) in enumerate(self.sources.table[['ID', 'x_peak', 'y_peak']].itertuples(index=False)):
+            match = old_rows.get(int(ID))
+            if match is not None and np.isclose(match[1], x) and np.isclose(match[2], y):
+                new_idx.append(i)
+                old_idx.append(match[0])
+            else:
+                added.append(i)
 
-        if verbose:
-            print(f"Extracted {self.N_src} source{'s' if self.N_src != 1 else ''}.")
-            print(f"Num. of filtered sources on the edge of the field: {N_filtered}")
+        for name, old_value in per_src.items():
+            if name not in new_managers['per_src'].parameters:
+                not_kept.append(name)
+                continue
+            value = new_managers['per_src'].get_value(name).detach().clone()
+            old_value = old_value.to(value).reshape(old_value.shape[0], *value.shape[1:]) # one row per old source, new layout
+            if new_idx:
+                value[new_idx] = old_value[old_idx]
+                if name == 'F_norm' and added:
+                    value[added] = old_value[old_idx].median(dim=0).values
+            new_managers['per_src'].parameters[name].value = value
 
-        # The mask that mask out overexposed and underexposed pixels. If it fails, the sources are discarded too: otherwise the
-        # object is left half-initialised (sources without a mask) and InitSimulation() would not re-run the extraction
-        try:
-            self._compute_mask_full()
-        except Exception:
-            self.sources, self.N_src, self.mask_full = None, 0, None
-            raise
+        self.fit_history = fit_history
+        self.stamp_fraction_ctrl = stamp_fraction if stamp_fraction is not None else self.stamp_fraction_ctrl
+        if not_kept:
+            warnings.warn(f"Parameters not carried over to the rebuilt PSF model (absent or of another shape): {not_kept}.")
+        if self.verbose:
+            state = 'fitted PSF' if fit_history else 'PSF'
+            print(f"PSF model rebuilt for {self.N_src} sources: {state} kept, astrometry and photometry kept for {len(new_idx)}, "
+                  f"{len(added)} new source{'s' if len(added) != 1 else ''} start{'s' if len(added) == 1 else ''} from the prediction.")
 
 
     def _compute_mask_full(self) -> torch.Tensor:
-        ''' Full-cube QC mask (0 means a bad pixel, 1 means a good pixel): over-/under-exposed and flickering peaks of the extracted
-            sources and the Na gap at them, the bad voxels found in the whole cube when it was loaded and the detected hot pixels.
-            Requires the extracted sources. '''
+        ''' Full-cube QC mask (0 means a bad pixel, 1 means a good pixel): over-exposed and flickering peaks of the extracted sources and
+            the Na gap at them, the bad voxels found in the whole cube when it was loaded and the detected hot pixels. Requires the
+            extracted sources.
+
+            Low-SNR peaks are not flagged: a low SNR is not a defect of the pixel, and a faint source is below the threshold in every
+            channel, so flagging it down-weighted its best-measured pixel over the whole spectrum in the disentangling (SimulateField)
+            and removed it from the profiles (DisplaySimulation). '''
         if self.sources is None:
             raise ValueError("Sources must be extracted before computing the mask: run ExtractSources() first.")
 
-        anomaly_mask, overexposure_mask, low_SNR_mask, Na_mask = self._detect_bad_exposures()
-        bad_regions = anomaly_mask | overexposure_mask | low_SNR_mask | Na_mask
+        anomaly_mask, overexposure_mask, _, Na_mask = self._detect_bad_exposures()
+        bad_regions = anomaly_mask | overexposure_mask | Na_mask
 
         self.mask_full = (~self._mask_bad_peaks(bad_regions)).float()
         self._zero_bad_voxels(self.mask_full)
         return self.mask_full
 
 
-    @torch.no_grad()
-    def _compute_flux_crop_factor(self, quasi_inf_PSF_size: int = 511) -> None:
-        ''' Computes composite chromatic flux normalization factor. '''
+    def _flux_normalization_terms(self, quasi_inf_PSF_size: int = 511) -> dict:
+        """
+        Flux normalization terms of the current PSF model at the spline nodes (at the simulated wavelengths without splines), from the PSF
+        on the axis and centred on its stamp, i.e. ignoring the field variability and the sub-pixel shifts of the sources:
 
-        current_PSF_size = self.PSF_model.model.N_pix # the actual size of the simulated PSFs
-        # Ensure that if PSF's small size is odd, then quasi-infinite PSF size is also odd to avoid sub-pixel shifts of the PSF core
-        quasi_inf_PSF_size -= (1-current_PSF_size % 2)
+        - 'core_fraction':  fraction of the flux of the stamp PSF (unit sum over the stamp) in the (2r+1)x(2r+1) box around its central
+                            pixel, the box over which ExtractSpectraFromCore averages the spectra of the sources (r = flux_core_radius);
+        - 'stamp_fraction': the least-squares coefficient of the stamp PSF that fits a source of unit flux over an infinite radius (the
+                            quasi-infinite PSF inside the stamp). Multiplying the stamp PSF by it normalizes the PSF to unit total flux:
+                            disentangling against such PSFs gives the total fluxes of the sources. It is the fraction of the flux inside
+                            the stamp, up to the difference between the PSF simulated on the stamp and the crop of the quasi-infinite one.
+        """
+        with torch.no_grad():
+            model = self.PSF_model
+            N     = model.model.N_pix
+            # The same parity as the stamp: both PSFs are then centred on their pixel size // 2
+            big = quasi_inf_PSF_size - (1 - N % 2)
 
-        if self.PSF_model.use_splines:
-            wvl_current = self.PSF_model.λ_sim.clone()
-            self.PSF_model.SetWavelengths(self.PSF_model.λ_ctrl) # instead of anchor λs, evaluate at spline nodes
+            if model.use_splines:
+                λ_current = model.λ_sim.clone()
+                model.SetWavelengths(model.λ_ctrl) # instead of anchor λs, evaluate at spline nodes
 
-        has_src_dirs = all(name in self.PSF_model.get_param_names() for name in ['src_dirs_x', 'src_dirs_y'])
-        if has_src_dirs:
-            coords_backup = (
-                self.PSF_model.inputs_manager['src_dirs_x'].clone(),
-                self.PSF_model.inputs_manager['src_dirs_y'].clone()
-            )
-            # Assume on-axis PSF for computing the ratio
-            self.PSF_model.inputs_manager['src_dirs_x'] *= 0.0
-            self.PSF_model.inputs_manager['src_dirs_y'] *= 0.0
+            # Source 0 on the axis and centred: its direction and astrometric shift are zeroed meanwhile
+            zeroed = [name for name in ('src_dirs_x', 'src_dirs_y', 'dx_ctrl', 'dy_ctrl', 'dx', 'dy') if name in model.get_param_names()]
+            backup = {name: model.inputs_manager[name].clone() for name in zeroed}
+            try:
+                for name in zeroed:
+                    model.inputs_manager[name] = backup[name] * 0.0
+                PSF_stamp = model.forward(src_ids=0)
+                model.SetImageSize(big) # quasi-infinite PSF image to compute how much flux is lost while cropping
+                PSF_big = model.forward(src_ids=0)
+            finally:
+                model.SetImageSize(N)
+                for name, value in backup.items():
+                    model.inputs_manager[name] = value
+                if model.use_splines:
+                    model.SetWavelengths(λ_current) # switch back to the original wavelengths
 
-        PSF_small = self.PSF_model.forward(src_ids=0) # compute only for the first source ignoring the field variability (just for speed's sake)
-        self.PSF_model.SetImageSize(quasi_inf_PSF_size) # quasi-infinite PSF image to compute how much flux is lost while cropping
+            PSF_stamp = PSF_stamp / PSF_stamp.sum(dim=(-2, -1), keepdim=True) # unit sum over the stamp
+            PSF_big   = PSF_big   / PSF_big.sum(dim=(-2, -1), keepdim=True)   # unit sum over a quasi-infinite radius
+            c, h, r   = big // 2, N // 2, self.flux_core_radius
+            PSF_crop  = PSF_big[..., c - h:c - h + N, c - h:c - h + N]       # the unit-flux PSF inside the stamp
 
-        PSF_inf = self.PSF_model.forward(src_ids=0)
-        self.PSF_model.SetImageSize(current_PSF_size)
+            core_fraction  = PSF_stamp[..., h - r:h + r + 1, h - r:h + r + 1].sum(dim=(-2, -1))
+            stamp_fraction = (PSF_stamp * PSF_crop).sum(dim=(-2, -1)) / PSF_stamp.pow(2).sum(dim=(-2, -1))
 
-        if self.PSF_model.use_splines:
-            self.PSF_model.SetWavelengths(wvl_current) # switch back to the original wavelengths
-
-        if has_src_dirs:
-            self.PSF_model.inputs_manager['src_dirs_x'], self.PSF_model.inputs_manager['src_dirs_y'] = coords_backup
-
-        # How much flux is cropped by assuming the finite size of the PSF. Since PSFs are normalized to ∑PSF≈1 per wavelength,
-        # the crop ratio is given by the ratio of the max pixel values in the small and quasi-infinite PSF images
-        crop_ratio = (PSF_inf.amax(dim=(-2,-1)) / PSF_small.amax(dim=(-2,-1))).squeeze()
-
-        # How much flux is spread out of the PSF core because PSF is not a single pixel but rather "a blob". In other words,
-        # compute the ratio of the flux in the PSF core (defined by a mask) to the total flux in the quasi-infinite PSF image.
-        core_mask_inf   = torch.tensor(mask_square(quasi_inf_PSF_size, self.flux_core_radius+1)[None,None,...], dtype=default_torch_type, device=self.device)
-        core_flux_ratio = torch.squeeze((PSF_inf * core_mask_inf).sum(dim=(-2,-1), keepdim=True) / PSF_inf.sum(dim=(-2,-1), keepdim=True))
-
-        # Compute composite normalization factor. Since the spectrum extracted from the PSF core is averaged over the core,
-        # we need to multiply it by the number of core pixels to get the total flux in the PSF core
-        PSF_norm_factor = self.N_core_pixels / core_flux_ratio / crop_ratio
         torch.cuda.empty_cache()
-        
+        return {'core_fraction': core_fraction.squeeze(), 'stamp_fraction': stamp_fraction.squeeze()}
+
+
+    def _compute_flux_crop_factor(self, quasi_inf_PSF_size: int = 511) -> None:
+        """
+        Chromatic flux normalization factors of the model, from the on-axis PSF (_flux_normalization_terms):
+
+        - F_norm_λ, used to render the sources from their core spectra: a source whose stamp PSF (unit sum over the stamp) has the
+          amplitude A has the core average A * core_fraction / N_core, so A = N_core / core_fraction * (core average). F and F_norm, fitted,
+          absorb what remains of the mismatch between the model and the data;
+        - stamp_fraction_ctrl, which normalizes the stamp PSFs to unit total flux for the disentangling (see _unit_flux_factor).
+        """
+        terms = self._flux_normalization_terms(quasi_inf_PSF_size)
+        PSF_norm_factor = self.N_core_pixels / terms['core_fraction']
+        self.stamp_fraction_ctrl = terms['stamp_fraction'].clone()
+
         if self.PSF_model.use_splines:
             self.PSF_model.inputs_manager['F_norm_λ_ctrl'] = PSF_norm_factor.clone() # store it, we'll need it later when simulating full spectrum
         else:
             self.PSF_model.inputs_manager['F_norm_λ'] = PSF_norm_factor.unsqueeze(0).clone() # we'll need it later when simulating full spectrum
+
+
+    def _unit_flux_factor(self, full: bool) -> torch.Tensor:
+        """
+        Per wavelength, the factor that turns the raw PSFs of the model (unit sum over the stamp, times F) into PSFs of unit flux over an
+        infinite radius: stamp_fraction / F, at the sparse (full=False) or full-spectrum wavelengths, [N_λ] on the model device.
+        The fluxes disentangled against such PSFs are the total fluxes of the sources. On-axis, see _flux_normalization_terms.
+        """
+        model = self.PSF_model
+        if self.stamp_fraction_ctrl is None:
+            self.stamp_fraction_ctrl = self._flux_normalization_terms()['stamp_fraction']
+        if not model.use_splines:
+            if full:
+                raise NotImplementedError("The full-spectrum flux normalization needs a PSF model with spline-based chromatic parameters.")
+            return (self.stamp_fraction_ctrl / model.inputs_manager['F']).flatten()
+
+        λ_normed = model.λ_full_normed if full else model.λ_sim_normed
+        stamp_fraction = model.evaluate_splines(self.stamp_fraction_ctrl.to(model.device), λ_normed).flatten()
+        F = model.evaluate_splines(model.inputs_manager['F_ctrl'], λ_normed).flatten()
+        return stamp_fraction / F
 
 
     @torch.no_grad()
@@ -1416,16 +1775,10 @@ class MUSEObservation:
         """
         if self.model_type != 'tiptorch':
             raise ValueError("Calibrator fine-tuning is only available for model_type='TipTorch'.")
-        if self.sources is None or self.N_src == 0:
-            raise ValueError("Sources must be extracted before fine-tuning. Run ExtractSources() first.")
-        if self.PSF_model is None:
-            raise ValueError("PSF model must be initialized before fine-tuning. Run InitSimulation() first.")
+        self._ensure_model()
 
         if self.calibrator is None or calibrator_path is not None:
-            self.calibrator = load_NFM_calibrator(
-                WEIGHTS_FOLDER / 'NFM_calibrator/NFM_calibrator_bundle.pth' if calibrator_path is None else calibrator_path,
-                device=self.device,
-            )
+            self._load_calibrator(calibrator_path)
             _ = self.calibrator.check_compatibility(self.PSF_model)
 
         # The fine-tuning decodes the network outputs with the outputs transformer (_calibrator_prediction_to_PSF_inputs): the direct layout. The
@@ -1613,10 +1966,22 @@ class MUSEObservation:
 
     # TODO: provide sources selection from outside
     def FitPSFModel(self, fit=['PSF', 'astrometry', 'photometry'], repeat=2, max_iter=200) -> None:
-        import gc
+        """
+        Fits the PSF model to the sources with a weight > 0 in sources_table, starting from the current parameters (the calibrator
+        prediction, or an earlier fit). fit: any of 'PSF' (shape), 'astrometry' (sub-pixel shifts), 'photometry' (per-source fluxes).
+        The simulated fields and the disentangled spectra are cleared: run SimulateField() again afterwards.
+        """
+        fit = [fit] if isinstance(fit, str) else list(fit)
+        unknown = set(fit) - {'PSF', 'astrometry', 'photometry'}
+        if unknown:
+            raise ValueError(f"Unknown fit component(s) {sorted(unknown)}: use 'PSF', 'astrometry' and/or 'photometry'.")
+        self._ensure_model()
+        if not (self.sources.table['weight'] > 1e-6).any():
+            raise ValueError("No source is used for the fit (all weights are 0): set a weight > 0 in sources_table, e.g. for a point source.")
+
         # Vector to store the encoded PSF model parameters
         x_params = None
-        
+
         optimizables_ = self._select_optimizable_variables(fit)
         weights_      = self._compute_fitting_weights()
         
@@ -1638,18 +2003,26 @@ class MUSEObservation:
                 include_params = optimizables_
             )
         # NOTE: Intrinsic values inside PSF_model.inputs manager are updated automatically on every function call
-             
+
+        # The unit-flux normalization of the disentangling follows the fitted PSF shape (F_norm_λ is left as fitted with)
+        self.stamp_fraction_ctrl = self._flux_normalization_terms()['stamp_fraction']
+        self.fit_history.append({'fit': fit, 'repeat': repeat, 'max_iter': max_iter, 'time': datetime.now().isoformat(timespec='seconds')})
+        # The simulated fields and disentangled spectra belong to the parameters before the fit
+        self._reset_simulation_products()
+
         # Clean up GPU memory after fitting
         gc.collect()
         torch.cuda.empty_cache()
-        
+
     
 
     def SimulateField(self, full_spectrum=False, disentangle_spectra=True, N_src_per_batch=None, N_λ_per_batch=None, force_cpu=True) -> torch.Tensor:
-        ''' Simulate all sources within the field. If full_spectrum is True, simulates the full spectrum instead of the sparse λ-subset. '''
-        
-        # Flag to indicate that the disentangling has been performed
-        self.is_disentangled = True & (disentangle_spectra and self.sources.spectra_sparse is not None)
+        '''
+        Simulates all the sources of the field, over the sparse wavelengths or the full spectrum (full_spectrum=True). With
+        disentangle_spectra, the source spectra and a constant background per wavelength are solved from the data with the simulated
+        PSFs (see GetSpectra). Returns the field without the background, which is kept in background_sparse / background_full.
+        '''
+        self._ensure_model()
 
         # ------------- In this branch, all spectral slices from the full range are simulated
         if full_spectrum:
@@ -1665,12 +2038,16 @@ class MUSEObservation:
                 pixel_weights_full = self.mask_full.clip(0.5) * self.valid_mask.cpu()
                 self._zero_bad_voxels(pixel_weights_full)
 
+                # The PSFs are disentangled normalized to unit flux over an infinite radius, so the fluxes are the total fluxes of the sources
+                unit_flux = self._unit_flux_factor(full=True).cpu() # [N_wvl_full]
+
                 # This function simulates raw PSFs per λ-batch and disentangles in one go, so no need to simulate field here
                 I_sim_full, fluxes_full, bg_full = self.disentangle_flux_batched(
                     λ_batch_size = N_λ_per_batch,
                     solver = 'linear', # for saving resources, let it be linear
                     verbose = False,
-                    pixel_weights = pixel_weights_full
+                    pixel_weights = pixel_weights_full,
+                    PSF_scale = unit_flux,
                 )
                 simulated = I_sim_full - bg_full.view(-1, 1, 1)
                 self.background_full   = bg_full
@@ -1678,16 +2055,12 @@ class MUSEObservation:
                 # Compute PSF normalization factors for the full spectral range. Without disentangling, it is done inside simulate_full()
                 PSF_norm_factor_full = self.PSF_model.evaluate_splines(self.PSF_model.inputs_manager['F_norm_λ_ctrl'], self.PSF_model.λ_full_normed)
                 F_norm = self.PSF_model.inputs_manager['F_norm']
-                
-                # The F_PSF factor is used to correct for the overall flux normalization changes during fitting, but it has the same value for all sources,
-                # so it doesn't affect the relative spectra shapes. However, it's important to apply it to get the correct absolute flux values in the spectra,
-                # assuming that ∑ PSF(λ) ≡ 1 for ∀ PSF ∈ field
-                F_PSF = self.PSF_model.evaluate_splines(self.PSF_model.inputs_manager['F_ctrl'], self.PSF_model.λ_full_normed)
-                
                 flux_normalization = (F_norm.view(-1, 1) * PSF_norm_factor_full).cpu()
+
                 # Both are [N_src, N_wvl_full], on CPU
-                self.sources.spectra_full_true = fluxes_full.T / F_PSF.cpu() # True astrophysical disentangled spectrum
-                self.sources.spectra_full      = fluxes_full.T / flux_normalization # Spectrum which is used for rendering PSFs in the field, used only for technical purposes
+                self.sources.spectra_full_true = fluxes_full.T # True astrophysical disentangled spectrum (total flux)
+                # Spectrum which is used for rendering PSFs in the field (raw PSF x flux_normalization x spectrum), used only for technical purposes
+                self.sources.spectra_full = fluxes_full.T * unit_flux / flux_normalization
                 
             else:
                 with torch.no_grad():
@@ -1716,9 +2089,11 @@ class MUSEObservation:
                 simulated, PSFs, flux_normalization = self.simulate_sparse(x=None, src_subset=None, return_PSFs=disentangle_spectra)
             
             if disentangle_spectra:
+                # The PSFs are disentangled normalized to unit flux over an infinite radius, so the fluxes are the total fluxes of the sources
+                unit_flux = self._unit_flux_factor(full=False) # [N_wvl]
                 I_sim, fluxes, bg_solved = self.disentangle_flux(
                     self.sources.select(None),
-                    PSFs,
+                    PSFs * unit_flux.view(1, -1, 1, 1),
                     self.cube_sparse,
                     solver='nonlinear',
                     fixed_bg=self.bg_prior,
@@ -1730,15 +2105,16 @@ class MUSEObservation:
                 simulated = I_sim - bg_solved.view(self.N_wvl, 1, 1) # Leave the pure PSF contribution in the simulated image
                 self.background_sparse = bg_solved
                 
-                F_PSF = self.PSF_model.evaluate_splines(self.PSF_model.inputs_manager['F_ctrl'], self.PSF_model.λ_sim_normed)
-                
-                # spectra_sparse stores flux per PSF core, not full flux per source, that's why we need it here
-                self.sources.spectra_sparse      = fluxes.T / flux_normalization # update the previous spectra estimates with the disentangling results
-                self.sources.spectra_sparse_true = fluxes.T / F_PSF
+                # spectra_sparse is the spectrum which renders the sources (raw PSF x flux_normalization x spectrum), the true one is the total flux
+                self.sources.spectra_sparse      = fluxes.T * unit_flux / flux_normalization # update the previous spectra estimates with the disentangling results
+                self.sources.spectra_sparse_true = fluxes.T
                 
             self.simulated_sparse = simulated
             # self.residue_sparse = (self.cube_sparse - I_sim) * self.valid_mask
-        
+
+        if disentangle_spectra:
+            self._disentangled['full' if full_spectrum else 'sparse'] = True
+
         gc.collect()
         torch.cuda.empty_cache()
 
@@ -1797,11 +2173,7 @@ class MUSEObservation:
                 "local":  (slice_y, slice_x),  # visible portion of the PSF stamp
             }
         """
-        if self.PSF_model is None:
-            raise ValueError(
-                "PSF model must be initialised before calling SimulatePSFAtPosition. "
-                "Run InitSimulation() first."
-            )
+        self._ensure_model()
         if not hasattr(self.PSF_model, 'RenderPSFAtDirection'):
             raise NotImplementedError(
                 f"SimulatePSFAtPosition requires a PSF model exposing RenderPSFAtDirection "
@@ -1810,20 +2182,31 @@ class MUSEObservation:
 
         # ── 1. Convert pixel position → angular direction (radians) ──────────
         pixel_scale = self.model_config['sensor_science']['PixelScale']  # [mas/pix]
-        dx_pix = float(x_pix) - float(self.field_center[0, 0])
-        dy_pix = float(y_pix) - float(self.field_center[0, 1])
-        dir_x  = dx_pix * pixel_scale / rad2mas  # [rad]
-        dir_y  = dy_pix * pixel_scale / rad2mas
+        dx_pix = float(x_pix) - float(self.field_center[0, 0]) # column offset
+        dy_pix = float(y_pix) - float(self.field_center[0, 1]) # row offset
+        # TipTorch's x axis is the image row axis (src_dirs_x = tan(zenith) cos(azimuth), the azimuth counted from the rows, see
+        # AddSourcesToModelConfig): the row offset goes to dir_x, the column offset to dir_y
+        dir_x  = dy_pix * pixel_scale / rad2mas  # [rad]
+        dir_y  = dx_pix * pixel_scale / rad2mas
 
         # ── 2. Simulate the raw PSF via the NFM wrapper ──────────────────────
-        PSF = self.PSF_model.RenderPSFAtDirection(
-            dir_x         = dir_x,
-            dir_y         = dir_y,
-            full_spectrum = full_spectrum,
-            λ_batch_size  = λ_batch_size if λ_batch_size is not None else self.λ_batch_size,
-            force_cpu     = force_cpu,
-            verbose       = verbose,
-        )
+        # It is rendered in the slot of source 0: its fitted astrometric shift is zeroed meanwhile, the PSF is centred on the stamp
+        shift_names = [name for name in ('dx_ctrl', 'dy_ctrl', 'dx', 'dy') if name in self.PSF_model.get_param_names()]
+        shift_backup = {name: self.PSF_model.inputs_manager[name][0:1].clone() for name in shift_names}
+        try:
+            for name in shift_names:
+                self.PSF_model.inputs_manager[name][0:1] = 0.0
+            PSF = self.PSF_model.RenderPSFAtDirection(
+                dir_x         = dir_x,
+                dir_y         = dir_y,
+                full_spectrum = full_spectrum,
+                λ_batch_size  = λ_batch_size if λ_batch_size is not None else self.λ_batch_size,
+                force_cpu     = force_cpu,
+                verbose       = verbose,
+            )
+        finally:
+            for name, value in shift_backup.items():
+                self.PSF_model.inputs_manager[name][0:1] = value
 
         # ── 3. Apply the chromatic crop factor (F_norm_λ) if requested ───────
         # Mirrors the flux-normalisation logic used in simulate_sparse / simulate_full,
@@ -1863,31 +2246,209 @@ class MUSEObservation:
         return canvas, PSF, {"global": global_slice, "local": local_slice}
 
 
-    def GetSpectra(self, source_id=None):
-        if self.sources is None:
-            raise ValueError("Sources must be initialized before getting spectra. Please run ExtractSources() first.")
-        
-        if self.sources.spectra_full is None:
-            raise ValueError("Spectra are not yet computed. Please run ExtractSources() first to get an initial spectra estimate.")
-        
-        if self.sources.spectra_full_true is None:
-            # Before disentangling: spectra_full_true isn't populated yet, so fall back to the crude
-            # initial guess extracted from the PSF core (set by ExtractSources / ExtractSpectraFromCore).
-            # This guess doesn't account for source overlaps or PSF flux normalization, so it's only approximate.
-            warnings.warn("Spectra are not disentangled yet so they are approximate. Please run SimulateField(full_spectrum=True, disentangle_spectra=True) to get the true astrophysical spectra.")
-            spectra = self.sources.spectra_full
-        else:
-            # After disentangling: spectra_full_true holds the true astrophysical spectrum
-            # (disentangled fluxes corrected for the PSF flux normalization), which is what we want here.
-            spectra = self.sources.spectra_full_true
-        
-        return spectra if source_id is None else spectra[source_id]
-        
+    # ------------------------------------------------------------------------------------------------------------------------------------
+    # Products: spectra and PSFs of the sources
+    # ------------------------------------------------------------------------------------------------------------------------------------
+    @staticmethod
+    def _is_full(spectral: str) -> bool:
+        if spectral not in ('full', 'sparse'):
+            raise ValueError(f"spectral must be 'full' or 'sparse', got '{spectral}'.")
+        return spectral == 'full'
+
+
+    def _spectra(self, positions: list[int], full: bool, warn: bool = True) -> tuple[torch.Tensor, np.ndarray, bool]:
+        """
+        Spectra of the extracted sources at 'positions' [N, N_λ] (CPU), their wavelengths [nm] and whether they are disentangled with the
+        current PSF model and sources. Falls back to the initial PSF-core estimate when no disentangled spectrum exists.
+        """
+        regime = 'full' if full else 'sparse'
+        true   = self.sources.spectra_full_true if full else self.sources.spectra_sparse_true
+        λ      = np.asarray(self.λ_full if full else self.λ_sparse, dtype=float).ravel()
+
+        if true is None:
+            if warn:
+                warnings.warn(f"The {regime} spectra are not disentangled yet: these are the approximate PSF-core estimates. "
+                              f"Run SimulateField(full_spectrum={full}) to disentangle them.")
+            spectra = self.sources.spectra_full if full else self.sources.spectra_sparse
+            return spectra[positions].detach().cpu(), λ, False
+
+        if warn and not self._disentangled[regime]:
+            warnings.warn(f"The {regime} spectra were disentangled before the last change of the PSF model or of the sources: "
+                          f"run SimulateField(full_spectrum={full}) again to update them.")
+        return true[positions].detach().cpu(), λ, self._disentangled[regime]
+
+
+    def GetSpectra(self, src=None, spectral: str = 'full'):
+        """
+        Spectra of the sources, by ID or name: a pandas Series for one source, a DataFrame with one column per source ID for several
+        (None = all). The index is the wavelength in nm. attrs holds the flux 'unit', 'disentangled' and the 'names' of the sources.
+
+        Once SimulateField has disentangled them, these are the total fluxes of the sources: the PSFs are normalized to unit flux over an
+        infinite radius, the flux outside the PSF stamp estimated from the on-axis PSF (field variability neglected). Before that,
+        'disentangled' is False and they are the averages over the PSF core of the data, a rough estimate of the shape only.
+
+        spectral: 'full' (every slice of the cube) or 'sparse' (the binned wavelengths used for the fit).
+        """
+        full = self._is_full(spectral)
+        self._ensure_sources()
+        ids = self._resolve_ids(src)
+        spectra, λ, disentangled = self._spectra(self._positions(ids), full)
+
+        index = pd.Index(λ, name='wavelength [nm]')
+        table = pd.DataFrame(spectra.numpy().T, index=index, columns=pd.Index(ids, name='ID'))
+        table.attrs = {'unit': self.flux_unit, 'disentangled': disentangled, 'spectral': spectral,
+                       'names': {ID: self._label(ID) for ID in ids}}
+        if self._is_single(src):
+            series = table[ids[0]]
+            series.name  = self._label(ids[0])
+            series.attrs = dict(table.attrs)
+            return series
+        return table
+
+
+    def _stamp_header(self, origin: tuple, full: bool, ID=None, normalize=None) -> fits.Header:
+        """ Header of a PSF stamp: the WCS of the cube shifted to the stamp (with the spectral axis for the full spectrum) and its metadata. """
+        header = fits.Header()
+        if self.cube_header is not None:
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore', FITSFixedWarning)
+                try:
+                    wcs = WCS(self.cube_header)
+                    wcs = wcs if full else wcs.celestial # the sparse wavelengths are not evenly spaced: they are given in SRCWAVE
+                    header.update(wcs.to_header())
+                    if 'CRPIX1' in header:
+                        header['CRPIX1'] -= origin[0]
+                        header['CRPIX2'] -= origin[1]
+                except Exception:
+                    pass
+        header['STAMPX0'] = (int(origin[0]), 'x of stamp pixel [0,0] in the cube, 0-based')
+        header['STAMPY0'] = (int(origin[1]), 'y of stamp pixel [0,0] in the cube, 0-based')
+        header['PSFNORM'] = (str(normalize), 'sum|peak|total: unit per slice; flux: source')
+        header['SPECTRAL'] = ('full' if full else 'sparse', 'wavelength sampling')
+        if ID is not None:
+            header['SRCID']   = (int(ID), 'source ID in sources_table')
+            header['SRCNAME'] = (self._label(ID), 'source name, or ID')
+        return header
+
+
+    def GetPSFs(
+        self,
+        src            = None,
+        *,
+        at             = None,
+        spectral: str  = 'full',
+        normalize: str | None = 'sum',
+        λ_batch_size   = None,
+        verbose: bool  = False,
+    ):
+        """
+        PSFs of the sources (by ID or name) or at arbitrary field positions, from the current PSF model.
+
+        Returns a PSFCube for one source / position, a dict {ID: PSFCube} for several sources (None = all) and a list for several positions.
+
+        Parameters
+        ----------
+        src : ID, name, or a list of them
+            Sources whose PSFs are rendered. Each PSF includes the source's fitted sub-pixel shift, so it is aligned with the data around it.
+        at : (x, y) or [(x, y), ...]
+            Field positions in pixels of the science cube instead of sources: the PSF there, centred on the stamp (e.g. for a target
+            that has no source in the catalog).
+        spectral : 'full' or 'sparse'
+            Every slice of the cube (slower) or the binned wavelengths of the fit.
+        normalize : 'sum', 'peak', 'total', 'flux' or None
+            'sum': unit sum per slice over the stamp. 'peak': unit peak per slice. 'total': unit flux per slice over an infinite radius, so
+            the stamp holds the fraction of the flux that falls inside it (the PSFs the spectra are disentangled with; on-axis estimate).
+            'flux': the source as rendered in the model field, i.e. the 'total' PSF times its spectrum (needs a source; disentangle the
+            spectra with SimulateField first for the final products). None: raw model output.
+        """
+        if normalize not in ('sum', 'peak', 'total', 'flux', None):
+            raise ValueError(f"normalize must be 'sum', 'peak', 'total', 'flux' or None, got '{normalize}'.")
+        if src is not None and at is not None:
+            raise ValueError("Give either src or at, not both.")
+        full = self._is_full(spectral)
+        self._ensure_model()
+
+        λ = np.asarray(self.λ_full if full else self.λ_sparse, dtype=float).ravel()
+        N = self.PSF_model.model.N_pix
+        λ_batch_size = self.λ_batch_size if λ_batch_size is None else λ_batch_size
+
+        def _normalized(PSFs: torch.Tensor) -> torch.Tensor:
+            if normalize == 'total':
+                return PSFs * self._unit_flux_factor(full).cpu().view(-1, 1, 1)
+            if normalize == 'sum':
+                return PSFs / PSFs.sum(dim=(-2, -1), keepdim=True)
+            if normalize == 'peak':
+                return PSFs / PSFs.amax(dim=(-2, -1), keepdim=True)
+            return PSFs
+
+        # ---- PSFs at field positions
+        if at is not None:
+            if normalize == 'flux':
+                raise ValueError("normalize='flux' needs a source spectrum: use src=, or 'sum' / 'peak' with at=.")
+            points = np.atleast_2d(np.asarray(at, dtype=float))
+            cubes = []
+            for x, y in points:
+                _, PSF, _ = self.SimulatePSFAtPosition(x, y, full_spectrum=full, apply_crop_factor=False, λ_batch_size=λ_batch_size, verbose=verbose)
+                origin = (int(round(x)) - N // 2, int(round(y)) - N // 2)
+                cubes.append(PSFCube(
+                    data        = _normalized(PSF.detach().cpu().float()).numpy(),
+                    wavelengths = λ,
+                    origin      = origin,
+                    normalize   = normalize,
+                    header      = self._stamp_header(origin, full, normalize=normalize),
+                ))
+            return cubes[0] if np.ndim(at) == 1 else cubes
+
+        # ---- PSFs of sources
+        ids = self._resolve_ids(src)
+        positions = self._positions(ids)
+
+        with torch.no_grad():
+            if full:
+                PSFs, _ = self.PSF_model.SimulateSpectralRange(src_ids=positions, λ_batch_size=λ_batch_size, sequential=True, verbose=verbose, force_cpu=True)
+            else:
+                PSFs = self.PSF_model(src_ids=positions).detach() # the sparse wavelengths of the fit
+
+            PSFs = PSFs.cpu().float()
+
+            if normalize == 'flux':
+                # The same scaling as simulate_sparse / simulate_full: the source's flux normalization times its rendering spectrum
+                λ_normed = self.PSF_model.λ_full_normed if full else self.PSF_model.λ_sim_normed
+                crop     = self.PSF_model.evaluate_splines(self.PSF_model.inputs_manager['F_norm_λ_ctrl'], λ_normed).cpu()
+                F_norm   = self.PSF_model.inputs_manager['F_norm'][positions].view(-1, 1).cpu()
+                spectra  = (self.sources.spectra_full if full else self.sources.spectra_sparse)[positions].cpu()
+                PSFs     = PSFs * (F_norm * crop * spectra).view(len(positions), -1, 1, 1)
+                if not self._disentangled['full' if full else 'sparse']:
+                    warnings.warn("normalize='flux' scales the PSFs with spectra that are not disentangled with the current model: "
+                                  f"run SimulateField(full_spectrum={full}) first for the final products.")
+            else:
+                PSFs = _normalized(PSFs)
+
+        cubes = {}
+        for i, (ID, pos) in enumerate(zip(ids, positions)):
+            (y0, _), (x0, _) = self.sources.slices_global[pos]
+            (ly0, _), (lx0, _) = self.sources.slices_local[pos]
+            origin = (int(x0 - lx0), int(y0 - ly0)) # the stamp may start outside the cube at the edges of the field
+            cubes[ID] = PSFCube(
+                data        = PSFs[i].numpy(),
+                wavelengths = λ,
+                origin      = origin,
+                ID          = ID,
+                name        = self.sources_table.at[ID, 'name'],
+                normalize   = normalize,
+                unit        = self.flux_unit if normalize == 'flux' else '',
+                header      = self._stamp_header(origin, full, ID=ID, normalize=normalize),
+            )
+            if normalize == 'flux':
+                cubes[ID].header['BUNIT'] = self.flux_unit
+        return cubes[ids[0]] if self._is_single(src) else cubes
+
 
     def DisplayField(self, cmap=None):
+        """ Displays the white-light image of the field with the sources of the catalog, labelled by name or ID. """
         if self.sources_table is None:
-            raise ValueError("Sources must be initialized before displaying. Please run DetectSources() or AddSources() first.")
-        
+            raise ValueError("There are no sources: run DetectSources() or AddSources() first.")
+
         # RGB plotting setting optimal for displaying the sparse data
         color_kwargs = {
             'saturation':  2.0,
@@ -1895,8 +2456,8 @@ class MUSEObservation:
             'wb_shift'  : -0.1,
             'mg_shift'  :  0.075
         }
-        
-        src_table = self.sources_table if self.sources is None else self.sources.table
+
+        src_table = self.sources_table.reset_index()
         if len(src_table) == 0:
             warnings.warn("The sources table is empty: the field is displayed without sources.")
 
@@ -1912,8 +2473,8 @@ class MUSEObservation:
             figsize      = (8, 8),
             **color_kwargs
         )
-   
-   
+
+
     @staticmethod
     def disentangle_flux(
         srcs: SourcesSubset,
@@ -1931,7 +2492,7 @@ class MUSEObservation:
         preferred_device = None,
         field_crop       = None,   # (slice_y, slice_x) to restrict pixel space during the solve; output is always full-field
         fixed_bg         = None,   # Optional fixed background [N_wvl] or [N_wvl, 1, 1]; if provided, bg is not solved
-        flux_reg         = 0.0,    # L2 regularization weight on spectrum; prevents blowup from collinear/overlapping PSFs
+        flux_reg         = 0.0,    # L2 regularization weight on spectrum, relative to the sum of squared residuals (both solvers); prevents blowup from collinear/overlapping PSFs
         flux_prior       = None,   # [N_wvl, N_src] prior target for spectrum regularization; if None, regularizes towards zero
         pixel_weights    = None,   # Optional per-pixel weights for the data term, [H, W] or chromatic [N_wvl, H, W]; e.g. to mask out (0) or down-weight broken pixels
     ):
@@ -2128,18 +2689,20 @@ class MUSEObservation:
         optimizer = torch.optim.Adam(optim_params, lr=lr)
         _reg_prior = _prior.detach() if flux_reg > 0 else None  # pre-fetch for loop; no grad needed
 
+        # The data term is a mean over the pixels (weighted: over the total weight, so that masked-out / down-weighted pixels don't shrink
+        # the loss scale). The regularization is divided by the same number, so that the objective is the one of the least-squares solve
+        # (_lstsq_reg), Σ W r² + flux_reg Σ (spectrum - prior)², up to a constant factor. A mean over the spectrum entries instead weighted
+        # the regularization ~N_pix / N_src times more, and Adam drifted the fluxes low by about n_iter * lr flux units.
+        loss_norm = float(N_wvl * N_pix) if W_data is None else W_data.sum().clamp_min(torch.finfo(dtype).eps)
+
         for i in range(n_iter):
             optimizer.zero_grad(set_to_none=True)
             spectrum = F.softplus(raw_spectrum)
             bg       = fixed_bg if raw_bg is None else (raw_bg if bg_unconstrained else F.softplus(raw_bg))
             residual = torch.matmul(P, spectrum.unsqueeze(-1)) + bg.view(N_wvl, 1, 1) - I_data
-            if W_data is None:
-                data_loss = residual.pow(2).mean()
-            else:
-                # Weighted mean (normalized by total weight) so masked-out/downweighted pixels
-                # don't shrink the loss scale, keeping it comparable to the unweighted case.
-                data_loss = (W_data * residual.pow(2)).sum() / W_data.sum().clamp_min(torch.finfo(dtype).eps)
-            loss = data_loss if _reg_prior is None else data_loss + flux_reg * (spectrum - _reg_prior).pow(2).mean()
+            squared  = residual.pow(2) if W_data is None else W_data * residual.pow(2)
+            data_loss = squared.sum() / loss_norm
+            loss = data_loss if _reg_prior is None else data_loss + flux_reg * (spectrum - _reg_prior).pow(2).sum() / loss_norm
 
             if not torch.isfinite(loss):
                 if verbose: print(f"iter {i:05d} | non-finite loss, stopping")
@@ -2179,6 +2742,7 @@ class MUSEObservation:
         solver        = 'linear',
         n_iter        = 1000,
         verbose       = False,
+        PSF_scale     = None,
         **disentangle_kwargs
     ):
         """
@@ -2196,6 +2760,8 @@ class MUSEObservation:
         solver        : str   - 'linear' or 'nonlinear'
         n_iter        : int   - Adam iterations per λ-batch
         verbose       : bool  - show per-batch progress information
+        PSF_scale     : [N_wvl_full] tensor or None - per-wavelength factor applied to the raw PSFs before the solve, e.g. to normalize
+                        them to unit total flux (see _unit_flux_factor); the fluxes are then relative to the scaled PSFs
         **disentangle_kwargs  - forwarded verbatim to DisentangleFlux; a chromatic
             'pixel_weights' map ([N_wvl_full, H, W]) is sliced per λ-batch automatically,
             while a shared [H, W] map (or None) is passed through unchanged to every batch.
@@ -2249,6 +2815,8 @@ class MUSEObservation:
                 force_cpu    = False,
                 verbose      = False,
             )
+            if PSF_scale is not None:
+                PSFs_batch = PSFs_batch * PSF_scale[λ0:λ1].to(PSFs_batch).view(1, -1, 1, 1)
             data_batch = self.cube_full[λ0:λ1].to(self.device, non_blocking=True)
 
             # Chromatic weights are sliced to match this λ-batch; a shared [H, W] map (or None)
@@ -2315,8 +2883,7 @@ class MUSEObservation:
         bg : torch.Tensor [N_λ, 1, 1]
             Mean background per wavelength slice, ready to broadcast over (H, W).
         """
-        if self.sources is None:
-            raise ValueError("Sources must be initialised before calling ExtractBackgroundFromResidue().")
+        self._ensure_sources()
 
         N_λ, H, W = residue.shape
         device     = residue.device
@@ -2378,55 +2945,36 @@ class MUSEObservation:
 
     def PlotSourceSpectra(self, src_ids=None, title='Sources spectra', show_sparse=True, plot_residual=False, smooth_kernel=None, figsize=(10, 6)):
         """
-            Plots the spectra of the sources extracted from the PSF core.
-            If plot_residual is True, plots the spectra extracted from the residual cube.
-            If smooth_kernel is provided, applies a simple boxcar smoothing to the full spectra for better visualization.
-            
+            Plots the spectra of the sources: the disentangled spectra once SimulateField() has run, the approximate PSF-core estimates
+            before that (with a warning).
+
             Parameters
             ----------
-            src_ids : int, list of int, or None
-                Source IDs to plot. If None, plots all sources.
+            src_ids : ID, name, a list of them, or None
+                Sources to plot. If None, plots all sources.
             title : str
                 Plot title.
             show_sparse : bool
                 Whether to show sparse wavelength samples as scatter points.
             plot_residual : bool
-                Whether to plot residual spectra instead of the original spectra.
+                Whether to plot residual spectra instead of the original spectra (not implemented yet).
             smooth_kernel : int or None
                 Boxcar smoothing kernel size for full spectra visualization.
             figsize : tuple
                 Figure size (width, height) in inches.
         """
-        if self.sources is None:
-            raise ValueError("Sources must be initialized before plotting spectra. Please run InitSources() first.")
-        
+        if plot_residual:
+            raise NotImplementedError("Residual spectra plotting is not properly implemented yet.")
+
         from astropy.convolution import convolve, Box1DKernel
 
-        if plot_residual:
-            raise NotImplementedError("Residual spectra plotting is not properly implemented yet.")
-            # if self.sources.spectra_res_full is None or self.sources.spectra_res_sparse is None:
-            #     print("Residual spectra are not available. Computing them now...")
-            #     self.sources.spectra_res_sparse, self.sources.spectra_res_full = \
-            #         self.ExtractSpectraFromCore(self.sources.table, self.residue_sparse, self.residue_full)
+        self._ensure_sources()
+        ids = self._resolve_ids(src_ids)
+        positions = self._positions(ids)
+        src_spectra_full,   λ_full,   _ = self._spectra(positions, full=True)
+        src_spectra_sparse, λ_sparse, _ = self._spectra(positions, full=False, warn=False)
 
-        src_subset = self.sources.select(src_ids) # select a subset of sources to plot
-
-        if plot_residual:
-            raise NotImplementedError("Residual spectra plotting is not properly implemented yet.")
-            # src_spectra_full   = src_subset.spectra_res_full
-            # src_spectra_sparse = src_subset.spectra_res_sparse
-        else:
-            # GetSpectra() returns the true astrophysical spectrum once disentangling has run,
-            # falling back to the crude PSF-core initial guess (with a warning) before that.
-            src_spectra_full = self.GetSpectra(source_id=src_subset.ids)
-            # No sparse counterpart to GetSpectra() exists yet, so mirror the same before/after
-            # disentangling fallback here: use the true sparse spectrum once it's available.
-            src_spectra_sparse = (
-                src_subset.spectra_sparse_true if src_subset.spectra_sparse_true is not None
-                else src_subset.spectra_sparse
-            )
-
-        N = len(src_subset.ids)
+        N = len(ids)
         colors = generate_random_colors(N)
 
         show_smooth = smooth_kernel is not None and smooth_kernel > 1
@@ -2435,43 +2983,42 @@ class MUSEObservation:
 
         vmin = min(src_spectra_full.min().item(), src_spectra_sparse.min().item() if show_sparse else float('inf'))
 
-        for i, src_id in enumerate(src_subset.ids):
-            plt.plot(self.λ_full, src_spectra_full[i],
+        for i, ID in enumerate(ids):
+            label = f'Source {self._label(ID)}'
+            plt.plot(λ_full, src_spectra_full[i],
                      linewidth=0.25, alpha=(0.5 if show_smooth else 0.8), color=colors[i],
-                     label=f'Source {src_id+1} (full spectrum)')
-            
+                     label=f'{label} (full spectrum)')
+
             if show_sparse:
-                plt.scatter(self.λ_sparse, src_spectra_sparse[i].cpu().numpy(),
+                plt.scatter(λ_sparse, src_spectra_sparse[i].numpy(),
                             color=colors[i], marker='o', s=30, alpha=1.0,
-                            label=f'Source {src_id+1} (sparse samples)')
+                            label=f'{label} (sparse samples)')
             if show_smooth:
                 spectrum_smooth = convolve(src_spectra_full[i].numpy(), Box1DKernel(smooth_kernel), boundary='extend')
-                plt.plot(self.λ_full, spectrum_smooth,
+                plt.plot(λ_full, spectrum_smooth,
                          linewidth=0.65, alpha=1, color=colors[i],
-                         label=f'Source {src_id+1}')
-                
+                         label=label)
+
             plt.axhline(0, color='gray', linewidth=0.8)
 
         plt.xlabel('Wavelength, [nm]')
-        plt.xlim(self.λ_full.min(), self.λ_full.max())
+        plt.xlim(λ_full.min(), λ_full.max())
         plt.ylim(vmin, None)
         plt.ylabel(r'Flux, [ $10^{-20} \frac{erg} {s \, \cdot \, cm^2 \, \cdot \, Å} ]$')
         plt.title(title)
-        
+
         if N < 10: # Don't plot it when too many sources are displayed to avoid cluttering the legend
             plt.legend()
-        
+
         plt.grid(alpha=0.3)
         plt.tight_layout()
         plt.show()
 
 
     def PlotStrehlRatio(self):
-        if self.PSF_model is None:
-            raise ValueError("PSF model must be initialized before plotting Strehl ratio. Please run InitPSFModel() first.")
-        
+        self._ensure_model()
         Strehls_per_λ = self.PSF_model.ComputeStrehl()
-        
+
         plt.title('Strehl ratio vs. λ (for the 1st source)')
         plt.plot(self.λ_sparse, 100.0 * Strehls_per_λ.flatten().cpu())
         plt.ylabel('Strehl ratio, [%]')
@@ -2482,21 +3029,25 @@ class MUSEObservation:
 
     def DisplaySimulation(self, plot_profiles=True, full_spectrum=False, cmap=None, focus_on_src=None) -> None:
         """
-        Renders the data, the simulation, and their difference for visual inspection. Optionally plots the radial profiles of the sources.
-        If focus_on_src is provided, zooms in on the ROI of that source; otherwise uses self.ROI_plot.
+        Renders the data, the simulation and the residual side by side, optionally with the radial profiles of the sources. The model
+        field carries no background (SimulateField solves it separately), so the background is subtracted from the data in every panel
+        and in the profiles. Simulates the field first if it is not simulated yet.
+
+        focus_on_src: the ID or name of a source to zoom on; None shows the whole valid field.
         """
-        # TODO: what about full mask here?
+        self._ensure_model()
+        if (self.simulated_full if full_spectrum else self.simulated_sparse) is None:
+            print(f"No {'full' if full_spectrum else 'sparse'}-spectrum simulation yet, simulating now...")
+            self.SimulateField(full_spectrum=full_spectrum)
+
         # Render the entire MUSE NFM spectrum
         if full_spectrum:
-            if self.simulated_full is None:
-                print("Full spectrum simulation not found, simulating now...")
-                self.SimulateField(full_spectrum=True)
+            data_  = self.cube_full
+            model_ = self.simulated_full
+            bg_    = self.background_full
+            mask_  = self.valid_mask.cpu()
 
-            data_   = self.cube_full
-            model_  = self.simulated_full
-            mask_   = self.valid_mask.cpu().numpy()
-
-            λ_ = np.linspace(440, 750, self.N_wvl_full)
+            λ_ = np.linspace(440, 750, self.N_wvl_full) # false colours: the MUSE range is mapped onto the visible one
             color_kwargs = {
                 'saturation':  1.25,
                 'contrast'  :  1.25,
@@ -2504,12 +3055,13 @@ class MUSEObservation:
                 'mg_shift'  :  0.15
             }
             label_ = 'full'
-            vmin, vmax = np.maximum(0.75, self.background_sparse.median().item()), None
-            
+            vmin, vmax = 0.75, None
+
         else:
             data_  = self.cube_sparse
             model_ = self.simulated_sparse
-            mask_ = self.valid_mask
+            bg_    = self.background_sparse
+            mask_  = self.valid_mask
 
             λ_ = np.linspace(440, 750, self.N_wvl)
             color_kwargs = {
@@ -2519,23 +3071,26 @@ class MUSEObservation:
                 'mg_shift'  :  0.075
             }
             label_ = 'sparse'
-            vmin, vmax = np.maximum(0.1, self.background_sparse.median().item()), None
-            
-        diff_  = (data_ - model_) * mask_
+            vmin, vmax = 0.1, None
 
-        if focus_on_src is not None and self.sources is not None:
-            (y0, y1), (x0, x1) = self.sources.slices_global[focus_on_src]
+        if focus_on_src is not None:
+            ID = self._resolve_ids(focus_on_src)[0]
+            (y0, y1), (x0, x1) = self.sources.slices_global[self._positions([ID])[0]]
             ROI_ = (Ellipsis, slice(y0, y1), slice(x0, x1))
         else:
             ROI_ = self.ROI_plot
 
+        # Cropped before anything else: the full cube takes several GB
+        bg_    = bg_.to(data_.device).view(-1, 1, 1)
+        data_c = data_[ROI_] - bg_
+        diff_c = (data_c - model_[ROI_].to(data_.device)) * mask_[ROI_].to(data_.device)
+
         fig, axes = plt.subplots(1, 3, figsize=(18, 6))
-        
-        for ax, arr, title in zip(axes, [data_, model_, diff_], ['Data', 'Model', 'Difference']):
+
+        for ax, arr, title in zip(axes, [data_c, model_[ROI_], diff_c], ['Data − background', 'Model', 'Residual']):
             _, vmin_, vmax_ = DisplaySpectralCube(
                 arr,
                 wavelengths = λ_,
-                ROI = ROI_,
                 cmap = cmap,
                 vmin = vmin,
                 vmax = vmax,
@@ -2548,14 +3103,15 @@ class MUSEObservation:
             # Make sure that next plots will re-use the same vmin/vmax for consistent color scaling
             if vmin is None: vmin = vmin_
             if vmax is None: vmax = vmax_
-            
+
         plt.tight_layout()
         plt.show()
+        del data_c, diff_c
 
         if plot_profiles:
             m_ = self.mask_full if full_spectrum else 1.0
-            PlotSourcesProfiles(data_*m_, model_*m_, self.sources.table, radius=16, title=f'Source radial profiles ({label_})')
-    
+            PlotSourcesProfiles((data_ - bg_) * m_, model_.to(data_.device) * m_, self.sources.table, radius=16, title=f'Source radial profiles ({label_})')
+
 
     @staticmethod
     def _tree_to(obj, device: "str | torch.device" = 'cpu'):
@@ -2604,16 +3160,20 @@ class MUSEObservation:
         -------
         Path - the path the state was saved to
         """
-        if self.sources is None:
-            raise ValueError("Sources must be initialized before saving OB state. Please run ExtractSources() first.")
+        self._ensure_sources()
 
         state = {
-            'format_version':     3,
+            'format_version':     5, # 5: the true spectra are total fluxes (unit-flux PSFs in the disentangling)
             'PSF_size':           self.PSF_size,
             'flux_core_radius':   self.flux_core_radius,
             'suppress_bump_flag': self.suppress_bump_flag,
             'suppress_LO_flag':   self.suppress_LO_flag,
             'is_disentangled':    self.is_disentangled,
+            'disentangled':       dict(self._disentangled),
+            'next_source_id':     self._next_source_id,
+            'model_sources':      deepcopy(self._model_sources),
+            'fit_history':        deepcopy(self.fit_history),
+            'stamp_fraction_ctrl': self._tree_to(self.stamp_fraction_ctrl, 'cpu'),
             'bg_prior':           self._tree_to(self.bg_prior, 'cpu'),
             'hot_pixel_table':    deepcopy(self.hot_pixel_table),
 
@@ -2674,13 +3234,16 @@ class MUSEObservation:
         self.N_core_pixels = (self.flux_core_radius * 2 + 1) ** 2
         self.suppress_bump_flag = state.get('suppress_bump_flag', self.suppress_bump_flag)
         self.suppress_LO_flag   = state.get('suppress_LO_flag', self.suppress_LO_flag)
-        self.is_disentangled    = state.get('is_disentangled', False)
         self.bg_prior = self._tree_to(state.get('bg_prior'), device)
         self.hot_pixel_table = deepcopy(state.get('hot_pixel_table'))
 
         # Restore sources & spectra exactly as saved (never recomputed), re-using SourcesData's own (de)serialization
         self.sources = SourcesData.load(state['sources'], device=device)
+        if 'ID' not in self.sources.table.columns: # states saved before the stable IDs: the IDs were the positions
+            self.sources.table['ID'] = self.sources.table['src_id'].to_numpy()
+        self._next_source_id = state.get('next_source_id', 0)
         self.sources_table = deepcopy(state['sources_table'])
+        self.sources.table['name'] = self.sources_table['name'].to_numpy() if len(self.sources_table) == len(self.sources) else ''
         self.N_src = len(self.sources)
 
         # Restore the PSF model; its own embedded config snapshot supersedes self.model_config
@@ -2702,116 +3265,239 @@ class MUSEObservation:
             warnings.warn(f"Could not recompute mask_full after loading OB state: {e}")
 
         # Restore the calibrator from its own checkpoint bundle (weights not duplicated in the OB state)
+        self.calibrator, self._calibrator_path = None, None
         if state.get('calibrator_path') is not None:
             try:
-                self.calibrator = load_NFM_calibrator(state['calibrator_path'], device=device)
+                self._load_calibrator(state['calibrator_path'])
             except Exception as e:
                 warnings.warn(f"Could not reload calibrator from '{state['calibrator_path']}': {e}")
-        else:
-            self.calibrator = None
+
+        # Which sources the model was built for, whether it was fitted and whether the spectra are disentangled with it
+        self._model_sources = state.get('model_sources')
+        if self._model_sources is None and self.PSF_model is not None: # older states: the model was built for the saved sources
+            self._model_sources = self._source_geometry(self.sources.table)
+        self.fit_history = state.get('fit_history')
+        if self.fit_history is None: # older states do not say whether the model was fitted
+            self.fit_history = [{'fit': ['unknown (older state)'], 'repeat': None, 'max_iter': None, 'time': None}] if self.PSF_model is not None else []
+        self._disentangled = dict(state.get('disentangled', {'sparse': state.get('is_disentangled', False), 'full': state.get('is_disentangled', False)}))
+        self.simulated_sparse, self.simulated_full = None, None
+
+        self.stamp_fraction_ctrl = self._tree_to(state.get('stamp_fraction_ctrl'), device)
+        if self.stamp_fraction_ctrl is None and self.PSF_model is not None:
+            self.stamp_fraction_ctrl = self._flux_normalization_terms()['stamp_fraction'] # F_norm_λ is kept as the state was fitted with
+        if state.get('format_version', 0) < 5 and self.is_disentangled:
+            # The true spectra of older states are the fluxes inside the PSF stamp (divided by F), not the total fluxes
+            self._disentangled = {'sparse': False, 'full': False}
+            warnings.warn("This state was saved before the true spectra became total fluxes (they held the flux inside the PSF stamp): "
+                          "run SimulateField() again to disentangle them with the current convention.")
 
         return self
 
 
-    def SaveModelCubeFITS(self, cube, output_path, λ_full, sources=None, compress=True, compression_type='GZIP_2'):
-        raise NotImplementedError("This function is not properly implemented yet.")
-        
-        from astropy.io import fits
-    
+    def _provenance_header(self) -> fits.Header:
+        """ Primary header of the exported products: where they come from and the state of the model. """
+        try:
+            from tiptorch import __version__ as tiptorch_version
+        except Exception:
+            tiptorch_version = 'unknown'
+
+        header = fits.Header()
+        header['ORIGIN']   = ('TipTorch', 'PSF model of a MUSE NFM observation')
+        header['TTVERS']   = (str(tiptorch_version), 'TipTorch version')
+        header['DATE']     = (datetime.now().isoformat(timespec='seconds'), 'file creation')
+        if self.primary_header is not None:
+            for key in ('OBJECT', 'DATE-OBS', 'EXPTIME', 'RA', 'DEC'):
+                if key in self.primary_header:
+                    header[key] = self.primary_header[key]
+        header['CUBEFILE'] = Path(self.cube_path).name if self.cube_path is not None else '' # reduced cube
+        header['RAWFILE']  = Path(self.raw_path).name  if self.raw_path  is not None else '' # raw exposure (telemetry)
+        header['PSFMODEL'] = (self.model_type, 'PSF model type')
+        header['CALIB']    = self._calibrator_path.name if self._calibrator_path is not None else '' # calibrator bundle
+        fitted = sorted({part for entry in self.fit_history for part in entry['fit']})
+        header['FITTED']   = (','.join(fitted) if fitted else 'none', 'none: calibrator prediction')
+        header['NSOURCES'] = (self.N_src, 'number of sources')
+        return header
+
+
+    def _catalog_hdu(self) -> fits.BinTableHDU:
+        """ The sources as a FITS table: ID, name, position (0-based cube pixels), sky coordinates if the cube has a WCS, peak, weight. """
+        table = self.sources_table
+        columns = [
+            fits.Column(name='ID',     format='K', array=table.index.to_numpy(dtype=np.int64)),
+            fits.Column(name='NAME',   format=f"{max(1, table['name'].str.len().max())}A", array=table['name'].to_numpy()),
+            fits.Column(name='X',      format='D', unit='pix', array=table['x_peak'].to_numpy(dtype=float)),
+            fits.Column(name='Y',      format='D', unit='pix', array=table['y_peak'].to_numpy(dtype=float)),
+        ]
+        wcs = self._celestial_wcs()
+        if wcs is not None:
+            ra, dec = wcs.wcs_pix2world(table['x_peak'].to_numpy(dtype=float), table['y_peak'].to_numpy(dtype=float), 0)
+            columns += [fits.Column(name='RA', format='D', unit='deg', array=ra), fits.Column(name='DEC', format='D', unit='deg', array=dec)]
+        columns += [
+            fits.Column(name='PEAK',   format='D', array=table['peak_value'].to_numpy(dtype=float)),
+            fits.Column(name='WEIGHT', format='D', array=table['weight'].to_numpy(dtype=float)),
+        ]
+        hdu = fits.BinTableHDU.from_columns(columns, name='SOURCES')
+        hdu.header['COMMENT'] = 'X, Y: 0-based pixels of the science cube. WEIGHT: weight in the PSF fit, 0 = not fitted.'
+        return hdu
+
+
+    def Export(
+        self,
+        folder,
+        *,
+        psfs: bool     = True,
+        spectra: bool  = True,
+        model: bool    = False,
+        spectral: str  = 'full',
+        normalize: str = 'sum',
+        prefix: str | None = None,
+        overwrite: bool = True,
+        λ_batch_size   = None,
+    ) -> dict:
         """
-        Save a 3D (N_wvl, H, W) or 4D (N_src, N_wvl, H, W) model cube to a FITS file.
+        Writes the products of the observation to FITS files in 'folder' and returns their paths:
 
-        3D input -> single image HDU (optionally compressed).
+        - <prefix>_spectra.fits: SOURCES, the catalog (ID, name, pixel and sky coordinates, weight), and SPECTRA, a table with the
+          wavelength [nm] and one flux column FLUX_<ID> per source (see GetSpectra).
+        - <prefix>_psfs.fits: one image extension PSF_<ID> per source, a [N_λ, N_pix, N_pix] PSF cube normalized as 'normalize' (see
+          GetPSFs) with the WCS of its stamp in the cube; with spectral='sparse', the wavelengths are in the WAVE extension.
+        - <prefix>_model.fits (model=True): the simulated field without background (MODEL) and the background per slice (BACKGROUND).
 
-        4D input with sources=None -> single zero-padded 4D image HDU (mostly zeros, poor use
-        of space even with compression).
-
-        4D input with sources=<DataFrame> -> multi-extension FITS: one compact HDU per source
-        (N_wvl, psf_H, psf_W), with the WCS in each extension encoding where the PSF belongs
-        in the full field. No zeros are stored at all - this is the recommended format.
-        Reading back: for source i, hdul[i+1].data gives its PSF cube; CRVAL1/2 give its
-        1-based (x, y) centroid in the full-field pixel frame.
-
-        Available compression types (all lossless for float32):
-        'GZIP_2'  - byte-shuffle + gzip, best for float PSF data (default)
-        'RICE_1'  - fast, good general-purpose
-        'HCOMPRESS_1' - hierarchical, slightly lossy unless scale=0 enforced
-
-        Parameters
-        ----------
-        cube             : array-like, shape (N_wvl, H, W) or (N_src, N_wvl, H, W)
-        output_path      : str or Path
-        λ_full           : 1-D array, wavelengths in nm
-        sources          : pd.DataFrame with 'x_peak' and 'y_peak' columns (0-based pixel coords),
-                        required for the compact multi-extension 4D format
-        compress         : bool, apply tile compression (default True)
-        compression_type : str, FITS tile compression algorithm (default 'GZIP_2')
+        prefix defaults to the name of the reduced cube. Run SimulateField() with the same 'spectral' first, so that the spectra are
+        disentangled: otherwise the approximate PSF-core estimates are written, with a warning.
         """
-        data = np.asarray(cube, dtype=np.float32)
-        is_4d = data.ndim == 4
+        full   = self._is_full(spectral)
+        folder = Path(folder)
+        folder.mkdir(parents=True, exist_ok=True)
+        prefix = prefix if prefix is not None else (Path(self.cube_path).stem if self.cube_path is not None else 'MUSE_NFM')
+        (self._ensure_model if (psfs or model) else self._ensure_sources)()
 
-        def _wcs_λ(hdr, λ_full):
-            hdr['CRVAL3'] = float(λ_full[0]);  hdr['CDELT3'] = float(λ_full[1] - λ_full[0])
-            hdr['CUNIT3'] = 'nm';              hdr['CTYPE3'] = 'WAVE';  hdr['CRPIX3'] = 1
+        primary = self._provenance_header()
+        regime  = 'full' if full else 'sparse'
+        written = {}
 
-        def _make_hdu(arr, hdr):
-            if compress:
-                return fits.CompImageHDU(arr, header=hdr, compression_type=compression_type)
-            return fits.ImageHDU(arr, header=hdr)
+        if spectra:
+            table = self.GetSpectra(spectral=spectral)
+            columns = [fits.Column(name='WAVE', format='D', unit='nm', array=table.index.to_numpy(dtype=float))]
+            columns += [fits.Column(name=f'FLUX_{ID}', format='E', unit=self.flux_unit, array=table[ID].to_numpy(dtype=np.float32)) for ID in table.columns]
+            spectra_hdu = fits.BinTableHDU.from_columns(columns, name='SPECTRA')
+            spectra_hdu.header['DISENT']   = (bool(table.attrs['disentangled']), 'disentangled with the current model')
+            spectra_hdu.header['SPECTRAL'] = (regime, 'wavelength sampling')
 
-        if is_4d and sources is not None:
-            # --- compact multi-extension format: one HDU per source, no zeros stored ---
-            primary = fits.PrimaryHDU()
-            primary.header['NSOURCES'] = (data.shape[0], 'Number of source PSF extensions')
-            primary.header['NWVL']     = (data.shape[1], 'Number of wavelength slices')
-            primary.header['COMMENT']  = 'Each extension contains one source PSF cube (N_wvl, H, W).'
-            primary.header['COMMENT']  = 'CRVAL1/2 gives the source centroid in full-field pixel coords (1-based).'
-            hdul = fits.HDUList([primary])
+            path = folder / f'{prefix}_spectra.fits'
+            fits.HDUList([fits.PrimaryHDU(header=primary), self._catalog_hdu(), spectra_hdu]).writeto(path, overwrite=overwrite)
+            written['spectra'] = path
 
-            psf_h, psf_w = data.shape[2], data.shape[3]
-            crpix_x = (psf_w + 1) / 2.0  # centre of the PSF cutout (1-based)
-            crpix_y = (psf_h + 1) / 2.0
+        if psfs:
+            path = folder / f'{prefix}_psfs.fits'
+            header = primary.copy()
+            header['PSFNORM'] = (str(normalize), 'sum|peak|total: unit per slice; flux: source')
+            hdus = [fits.PrimaryHDU(header=header), self._catalog_hdu()]
+            if not full:
+                hdus.append(fits.BinTableHDU.from_columns(
+                    [fits.Column(name='WAVE', format='D', unit='nm', array=np.asarray(self.λ_sparse, dtype=float).ravel())], name='WAVE'))
+            fits.HDUList(hdus).writeto(path, overwrite=overwrite)
 
-            for i in range(data.shape[0]):
-                hdr = fits.Header()
-                # Spatial WCS: reference pixel is the PSF centre; CRVAL encodes its position
-                # in the full field (FITS 1-based convention, hence +1)
-                hdr['CRPIX1'] = crpix_x;   hdr['CRVAL1'] = float(sources.iloc[i]['x_peak']) + 1
-                hdr['CDELT1'] = 1;         hdr['CUNIT1'] = 'pixel'; hdr['CTYPE1'] = 'PIXEL'
-                hdr['CRPIX2'] = crpix_y;   hdr['CRVAL2'] = float(sources.iloc[i]['y_peak']) + 1
-                hdr['CDELT2'] = 1;         hdr['CUNIT2'] = 'pixel'; hdr['CTYPE2'] = 'PIXEL'
-                _wcs_λ(hdr, λ_full)
-                hdr['SRCIDX']  = (i,     'Source index (0-based)')
-                hdul.append(_make_hdu(data[i], hdr))
+            # Appended a few sources at a time: the full-spectrum PSFs of a crowded field do not fit in memory together
+            ids = self.sources_table.index.tolist()
+            chunk = 8
+            for start in tqdm(range(0, len(ids), chunk), desc='Exporting PSFs', disable=len(ids) <= chunk):
+                cubes = self.GetPSFs(ids[start:start + chunk], spectral=spectral, normalize=normalize, λ_batch_size=λ_batch_size)
+                for ID, cube in cubes.items():
+                    hdu = cube.to_hdu()
+                    hdu.header['EXTNAME'] = f'PSF_{ID}'
+                    fits.append(path, hdu.data, hdu.header)
+            written['psfs'] = path
 
-            hdul.writeto(str(output_path), overwrite=True)
-            comp_label = f' ({compression_type} compressed)' if compress else ''
-            print(f"Saved {data.shape[0]}-source multi-extension FITS{comp_label} to {output_path}")
+        if model:
+            simulated = self.simulated_full if full else self.simulated_sparse
+            if simulated is None:
+                simulated = self.SimulateField(full_spectrum=full)
+            background = (self.background_full if full else self.background_sparse).detach().cpu().numpy().astype(np.float32)
+            model_header = self._stamp_header((0, 0), full)
+            for key in ('STAMPX0', 'STAMPY0', 'PSFNORM'):
+                del model_header[key]
+            model_header['BUNIT'] = self.flux_unit
 
+            path = folder / f'{prefix}_model.fits'
+            fits.HDUList([
+                fits.PrimaryHDU(header=primary),
+                fits.ImageHDU(simulated.detach().cpu().numpy().astype(np.float32), header=model_header, name='MODEL'),
+                fits.ImageHDU(background, name='BACKGROUND'),
+            ]).writeto(path, overwrite=overwrite)
+            written['model'] = path
+
+        if self.verbose:
+            for kind, path in written.items():
+                print(f"Exported {kind}: {path}")
+        return written
+
+
+    def __repr__(self) -> str:
+        try:
+            return self._summary()
+        except Exception as e: # a summary must never fail
+            return f"<MUSEObservation {self.cube_path} (summary unavailable: {e})>"
+
+
+    def _summary(self) -> str:
+        name  = Path(self.cube_path).name if self.cube_path is not None else 'MUSE NFM cube'
+        lines = [f"MUSEObservation: {name}"]
+
+        if self.primary_header is not None:
+            info = [str(self.primary_header.get('OBJECT', '')).strip()]
+            if 'DATE-OBS' in self.primary_header:
+                info.append(f"observed {self.primary_header['DATE-OBS']}")
+            if 'EXPTIME' in self.primary_header:
+                info.append(f"{float(self.primary_header['EXPTIME']):.0f} s")
+            lines.append("  Target      " + ', '.join(i for i in info if i))
+        if self.raw_path is not None:
+            conditions = []
+            telemetry = self.reduced_telemetry
+            if isinstance(telemetry, pd.DataFrame) and len(telemetry):
+                row = telemetry.iloc[0]
+                value = lambda key: float(row[key]) if key in row and pd.notna(row[key]) else None
+                if value('Airmass')         is not None: conditions.append(f"airmass {value('Airmass'):.2f}")
+                if value('Seeing (header)') is not None: conditions.append(f"seeing {value('Seeing (header)'):.2f}\"")
+                if value('Tau0 (header)')   is not None: conditions.append(f"tau0 {value('Tau0 (header)') * 1e3:.1f} ms")
+                if value('NGS mag')         is not None: conditions.append(f"NGS {value('NGS mag'):.1f} mag")
+            lines.append(f"  Telemetry   {Path(self.raw_path).name}" + (f": {', '.join(conditions)}" if conditions else ''))
+
+        H, W = self.cube_full.shape[-2:]
+        λ = np.asarray(self.λ_full, dtype=float)
+        lines.append(f"  Cube        {W} x {H} px, {self.N_wvl_full} slices {λ.min():.1f}-{λ.max():.1f} nm, {self.N_wvl} sparse bins")
+
+        table = self.sources_table
+        if table is None or len(table) == 0:
+            lines.append("  Sources     none: DetectSources() or AddSources()")
         else:
-            # --- single HDU fallback (3D, or 4D without source positions) ---
-            hdr = fits.Header()
-            hdr['CRVAL1'] = 1; hdr['CDELT1'] = 1; hdr['CUNIT1'] = 'pixel'; hdr['CTYPE1'] = 'PIXEL'; hdr['CRPIX1'] = 1
-            hdr['CRVAL2'] = 1; hdr['CDELT2'] = 1; hdr['CUNIT2'] = 'pixel'; hdr['CTYPE2'] = 'PIXEL'; hdr['CRPIX2'] = 1
-            _wcs_λ(hdr, λ_full)
-            if is_4d:
-                hdr['CTYPE4'] = 'OBJECT'; hdr['CRPIX4'] = 1; hdr['CRVAL4'] = 1; hdr['CDELT4'] = 1
+            fitted = int((table['weight'] > 1e-6).sum())
+            named  = [n for n in table['name'] if n]
+            text   = f"{len(table)}, IDs {table.index.tolist()}" if len(table) <= 12 else f"{len(table)}, IDs {table.index.min()}..{table.index.max()}"
+            text  += f": {fitted} used for the PSF fit, {len(table) - fitted} simulated only"
+            if named:
+                text += f"; named {named[:6]}{'...' if len(named) > 6 else ''}"
+            lines.append(f"  Sources     {text}")
 
-            if compress:
-                hdul = fits.HDUList([fits.PrimaryHDU(), fits.CompImageHDU(data, header=hdr, compression_type=compression_type)])
+        if self.PSF_model is None:
+            lines.append(f"  PSF model   {self.model_type}, not built yet: built from the calibrator prediction on first use")
+        else:
+            calibrator = f", calibrator {self._calibrator_path.name}" if self._calibrator_path is not None else ''
+            if self.fit_history:
+                parts = sorted({part for entry in self.fit_history for part in entry['fit']})
+                state = f"fitted ({', '.join(parts)}; {len(self.fit_history)} run{'s' if len(self.fit_history) > 1 else ''})"
             else:
-                hdul = fits.HDUList([fits.PrimaryHDU(data, header=hdr)])
+                state = "calibrator prediction, not fitted"
+            lines.append(f"  PSF model   {self.model_type}{calibrator}: {state}")
+            if table is not None and len(table) and not self._same_geometry(self._model_sources, self._source_geometry(table.reset_index())):
+                lines.append("              the sources changed: the model is rebuilt on next use, keeping the fitted PSF")
 
-            hdul.writeto(str(output_path), overwrite=True)
-            ndim_label = '4D' if is_4d else '3D'
-            comp_label = f' ({compression_type} compressed)' if compress else ''
-            print(f"Saved {ndim_label} model cube{comp_label} to {output_path}")
-
-        # stem = os.path.splitext(os.path.basename(cube_path))[0]
-        # suffix = '_modeled_cube_objects' if np.asarray(PSFs_separated).ndim == 4 else '_modeled_cube'
-        # output_file = data_folder / f'{stem}{suffix}.fits'
-        # Pass PSFs_separated (N_src, N_wvl, 111, 111) + source positions -> compact multi-extension format, no zeros
-        # SaveModelCubeFITS(PSFs_separated, output_file, λ_full, sources=sources)
+        def regime_state(simulated, regime):
+            if self._disentangled[regime]:
+                return 'disentangled'
+            return 'simulated' if simulated is not None else 'not simulated'
+        lines.append(f"  Simulation  sparse: {regime_state(self.simulated_sparse, 'sparse')}, full: {regime_state(self.simulated_full, 'full')}")
+        return '\n'.join(lines)
 
 
     def cleanup(self):

@@ -421,7 +421,7 @@ def DisplaySpectralCube(
         Any Matplotlib colormap name (e.g. ``'gray'``, ``'inferno'``,
         ``'viridis'``) → sum λ and display with that colormap. Default ``'gray'``.
     show_markers : bool - draw a circle (or rectangle) per source. Default True.
-    show_ids : bool     - annotate each marker with its source index. Default False.
+    show_ids : bool     - annotate each marker with the source name, or its ID. Default False.
     show_weights : bool - fill markers with alpha ∝ source weight. Default False.
     ROI : tuple of slices or None
         Region of interest, e.g. ``np.s_[..., y0:y1, x0:x1]``.
@@ -486,7 +486,17 @@ def DisplaySpectralCube(
                 ax_.add_patch(mpatches.Rectangle((x - r, y - r), side, side, fill=False, edgecolor=edge_color, linewidth=0.8, zorder=9))
             
             if show_ids:
-                ax_.text(x + r * 0.8, y + r * 0.8, str(src_df_.index[i]), color=marker_color, fontsize=6, va='bottom', ha='left', zorder=11)
+                ax_.text(x + r * 0.8, y + r * 0.8, _source_label(src_df_, i), color=marker_color, fontsize=6, va='bottom', ha='left', zorder=11)
+
+    def _source_label(src_df_, i):
+        """ The name of the i-th source if it has one, else its stable 'ID' column, else its row index. """
+        if 'name' in src_df_.columns:
+            name = src_df_['name'].iloc[i]
+            if isinstance(name, str) and name:
+                return name
+        if 'ID' in src_df_.columns:
+            return str(src_df_['ID'].iloc[i])
+        return str(src_df_.index[i])
 
     def _get_sources_table(sources):
         """Normalise SourcesData / SourcesSubset / DataFrame to a DataFrame (or None)."""
