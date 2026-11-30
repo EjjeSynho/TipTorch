@@ -1,0 +1,97 @@
+{
+  "name": "best_calibrator",
+  "debug": false,
+  "seed": 43,
+  "batch_size": 16,
+  "derotated_PSFs": false,
+  "continue_training": false,
+  "reuse_pretrain": true,
+  "run_kfold_difficulty": false,
+  "kfolds": 5,
+  "kfold_epochs": 120,
+  "kfold_patience": 12,
+  "difficulty_alpha": 0.3,
+  "difficulty_clip_min": 0.5,
+  "difficulty_clip_max": 2.0,
+  "tune": {
+    "enabled": false,
+    "params": [
+      "F_ctrl",
+      "dn"
+    ],
+    "num_epochs": 20,
+    "lr": 0.001
+  },
+  "ensemble": {
+    "enabled": false,
+    "extra_seeds": [
+      44,
+      45
+    ]
+  },
+  "model": {
+    "LO_NCPAs": true,
+    "chrom_defocus": false,
+    "anisotropic_jitter": false,
+    "wing_kernel": false,
+    "use_Moffat": false,
+    "retain_PSDs": false,
+    "N_spline_nodes": 5,
+    "Z_mode_max": 9
+  },
+  "calibrator": {
+    "type": "direct",
+    "hidden_dim": 48,
+    "dropout_rate": 0.2,
+    "predicted_keys": [
+      "F_ctrl",
+      "J_ctrl",
+      "r0",
+      "dn",
+      "Cn2_weights",
+      "LO_coefs"
+    ],
+    "factor_keys": [],
+    "optimized_shared_keys": [],
+    "fitted_keys": [
+      "dx_ctrl",
+      "dy_ctrl"
+    ],
+    "fitted_shared_keys": []
+  },
+  "trainer": {
+    "lr": 0.01,
+    "lambda_step": 1,
+    "random_state": 43,
+    "num_epochs": 500,
+    "patience": 20,
+    "nan_recovery": true,
+    "max_nan_recoveries": 10,
+    "pretrain_epochs": 100,
+    "pretrain_patience": 15
+  },
+  "loss": {
+    "type": "legacy",
+    "LO_sign_penalty": true
+  },
+  "weights_subdir": "NFM_calibrator_legacy",
+  "max_train_samples": null,
+  "ablation": {
+    "sample_counts": [
+      10,
+      20,
+      50,
+      100,
+      150,
+      200,
+      250,
+      300,
+      350,
+      400
+    ],
+    "n_repeats": 5,
+    "base_seed": 200,
+    "output_subdir": "NFM_data_ablation",
+    "include_full_dataset": true
+  }
+}

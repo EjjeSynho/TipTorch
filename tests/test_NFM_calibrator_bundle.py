@@ -6,7 +6,8 @@ MUSE telemetry (`muse_df.pickle` -> filter / reduce / scale / impute), and the l
 1. The bundle's `telemetry_preprocessor` state (and Cn2 grid) equals the dataset cache's one, feature names match the calibrator inputs;
    the bundle carries the telemetry resources (LGS / IRLOS archive tables, median Cn2 profile).
 2. `NFMCalibrator.prepare_telemetry(raw telemetry)` reproduces the dataset telemetry vectors of every sample (atol 1e-5).
-3. `NFMCalibrator.forward_prepared` reproduces the best checkpoint's network, with the phase-bump column prepended to LO_coefs.
+3. `NFMCalibrator.forward_prepared` reproduces the best checkpoint's network (a seed ensemble: the mean of the networks of the checkpoints
+   of all its seeds), with the phase-bump column prepended to LO_coefs.
 4. `NFMCalibrator.save` -> reload gives the same outputs and the same preprocessor; `inverse_transform` inverts the scaling.
 
 Needs the dataset cache built in the run's regime (`dataset_cache/muse_STD_stars_dataset.pt`, raw frames or derotated, ~3.6 GB), `muse_df.pickle` of the STD folder and the
@@ -95,16 +96,24 @@ def main():
     results.append(check(err < 1e-5, f'prepare_telemetry(raw muse_df) reproduces the dataset telemetry vectors (max |diff| = {err:.2e})'))
 
     # 3. Network of the bundle vs. the checkpoint
-    ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
-    net = SmallCalibratorNet(**bundle['net_arch']).to(device)
-    net.load_state_dict(ckpt['calibrator_state_dict'])
-    net.eval()
+    # A seed ensemble: the checkpoints of the extra seeds are next to the one of the first seed, the bundle averages the networks
+    ensemble = meta.get('ensemble')
+    checkpoint_paths = [checkpoint_path] + [checkpoint_path.with_name(f'{args.name}_seed{seed}_checkpoint.pth') for seed in (ensemble['seeds'][1:] if ensemble else [])]
+    results.append(check(bundle.get('N_members', 1) == len(checkpoint_paths), f"bundle holds {bundle.get('N_members', 1)} network(s), the run has {len(checkpoint_paths)}"))
+    y_members = []
+    for path in checkpoint_paths:
+        ckpt = torch.load(path, map_location=device, weights_only=False)
+        net = SmallCalibratorNet(**bundle['net_arch']).to(device)
+        net.load_state_dict(ckpt['calibrator_state_dict'])
+        net.eval()
+        with torch.no_grad():
+            y_members.append(net(stored))
+    y_ckpt = torch.stack(y_members).mean(dim=0) if len(y_members) > 1 else y_members[0]
     with torch.no_grad():
-        y_ckpt = net(stored)
         x_pred = calibrator.forward_prepared(stored)
         y_bundle = calibrator.net(stored)
     err = (y_ckpt - y_bundle).abs().max().item()
-    results.append(check(err == 0.0, f'bundle network == best checkpoint network (max |diff| = {err:.2e}, epoch {ckpt.get("epoch")})'))
+    results.append(check(err == 0.0, f'bundle network == best checkpoint network{"s, averaged" if len(y_members) > 1 else ""} (max |diff| = {err:.2e})'))
     with torch.no_grad():
         x_pred_ckpt = calibrator._params_from_pred(y_ckpt, stored)
     err = max((x_pred[k][:, 1:] if k == 'LO_coefs' else x_pred[k]).sub(x_pred_ckpt[k]).abs().max().item() for k in x_pred_ckpt)

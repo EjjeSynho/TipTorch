@@ -22,11 +22,11 @@ from pathlib import Path
 _here = Path(__file__).resolve().parent if '__file__' in dir() else Path.cwd().resolve()
 sys.path.insert(0, str(next((p for p in (_here, *_here.parents) if (p / 'calibrators').is_dir()), _here / 'machine_learning')))
 from tiptorch._config import *
-from calibrators.NFM_calibrator import NFMDataset, build_NFM_trainer, release_gpu_memory, load_STD_dataset, CONFIGS_FOLDER
+from calibrators.NFM_calibrator import NFMDataset, build_NFM_trainer, calibrator_network, release_gpu_memory, load_STD_dataset, CONFIGS_FOLDER
 from calibrators.NFM_validation_utils import predict_cubes, core_halo_metrics, metrics_table
 
 _parser = argparse.ArgumentParser(description="Compare NFM calibrators on the validation set")
-_parser.add_argument('runs', nargs='*', help='name=path (checkpoint with calibrator_state_dict, or bundle with net_state_dict)')
+_parser.add_argument('runs', nargs='*', help='name=path (checkpoint with calibrator_state_dict, or bundle with net_state_dict, a seed ensemble included)')
 _parser.add_argument('--config', type=str, default=None, help='training config (default: calibrators/configs/NFM_calibrator_config.json)')
 _parser.add_argument('--device', type=str, default=None)
 _parser.add_argument('--out',    type=str, default=None, help='JSON file for the metrics')
@@ -70,15 +70,19 @@ def evaluate(name, predict):
 for run in _args.runs:
     name, path = run.split('=', 1)
     state = torch.load(path, map_location=device, weights_only=False)
-    
+    trainer.calibrator = calibrator # the single network of the config; a bundle brings its own (possibly a seed ensemble)
+
     if 'calibrator_state_dict' in state:   # checkpoint
         trainer.calibrator.load_state_dict(state['calibrator_state_dict'])
-        trainer._load_extra_state(state)
-    else:                                  # bundle or pretrain weights
-        trainer.calibrator.load_state_dict(state.get('net_state_dict', state))
-        trainer._load_extra_state(state)
+    elif 'net_state_dict' in state:        # bundle
+        trainer.calibrator = calibrator_network(state, device)
+    else:                                  # pretrain weights
+        trainer.calibrator.load_state_dict(state)
+    trainer._load_extra_state(state)
         
     evaluate(name, lambda tel_b, fit_b, idxs_b: trainer._predict(tel_b)[1])
+
+trainer.calibrator = calibrator
 
 # The per-sample fits: directly (the floor of the PSF model), and through the parameterization (direct: normalized fits, factor: the
 # corrections reproducing them)

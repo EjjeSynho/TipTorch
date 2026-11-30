@@ -23,6 +23,7 @@ from calibrators.NFM_calibrator import (build_PSF_model,
     load_STD_dataset,
     build_NFM_trainer,
     load_NFM_calibrator,
+    calibrator_network,
     load_telemetry_preprocessor,
     release_gpu_memory,
     telemetry_base_params,
@@ -137,6 +138,9 @@ logger.info(f"Split: {len(trainer.train_idx)} train / {len(trainer.val_idx)} val
 if not BEST_CALIB_PATH.exists():
     raise FileNotFoundError(f"Checkpoint of the validated run not found: {BEST_CALIB_PATH}")
 trainer.load_checkpoint(BEST_CALIB_PATH, load_optimizer=False) # the optimizer state is not needed for the validation
+if _bundle_state.get('N_members', 1) > 1: # seed ensemble: the bundle holds all the networks, the checkpoint only the one of the first seed
+    trainer.calibrator = calibrator = calibrator_network(_bundle_state, default_device)
+    logger.info(f"Seed ensemble of {_bundle_state['N_members']} networks")
 calibrator.eval()
 
 PSFs_pred_cube, PSFs_data_cube, validation_ids, NN_predictions, telemetry_vecs, final_val_loss = trainer.validate(return_cubes=True)

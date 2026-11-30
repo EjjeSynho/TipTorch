@@ -24,7 +24,7 @@ from matplotlib.colors import LogNorm
 
 from data_processing.MUSE_data_utils import GetSpectrum, LoadCachedDataMUSE, detect_flickering_peaks, spectral_outlier_scores, NA_GAP_SLICES
 from data_processing.MUSE_data_utils import detect_bad_voxels, repair_binned_slices, spectral_bin_edges
-from machine_learning.calibrators.NFM_calibrator import NFMCalibrator
+from machine_learning.calibrators.NFM_calibrator import NFMCalibrator, load_NFM_calibrator
 from fitting.PSF_optimizer import OptimizePSFModel
 from tiptorch.PSF_models.NFM_wrapper import PSFModelNFM
 from tiptorch.PSF_models.NFM_Moffat import MoffatPSFModelNFM
@@ -135,7 +135,7 @@ class MUSEObservation:
         
         self.simulated_sparse = None # stores simulated field
         self.simulated_full   = None # stores simulated field for the full MUSE-NFM spectrum
-        self.calibrator       = None # NFMCalibrator used to initialize / fine-tune the physical model
+        self.calibrator       = None # NFMCalibrator / NFMFactorCalibrator (load_NFM_calibrator) used to initialize / fine-tune the physical model
         
         
 
@@ -766,26 +766,30 @@ class MUSEObservation:
 
         if self.model_type == 'tiptorch':
             self.AddSourcesToModelConfig()
-            # Initialize the PSF model
-            self.PSF_model = PSFModelNFM(
-                self.model_config,
-                multiple_obs   = False,
-                LO_NCPAs       = True,
-                chrom_defocus  = False,
-                use_Moffat     = False,
-                model_type     = 'physics-based',
-                N_spline_nodes = 5,
-                Z_mode_max     = 9,
-                device         = self.device,
-                λ_min          = self.λ_full.min().item() * 1e-9, # [m]
-                λ_max          = self.λ_full.max().item() * 1e-9, # [m]
-                num_λ_slices   = len(self.λ_full)
-            )       
-            # Get the initial guess for the PSF model parameters via calibrator NN
+            # The calibrator gives the initial guess of the PSF model parameters. It is loaded first: the PSF model is built in the jitter / wing
+            # regime the calibrator was trained in (model_flags of the bundle), otherwise its predictions of that regime would be dropped
             if path_to_calibrator is None:
                 path_to_calibrator = WEIGHTS_FOLDER / 'NFM_calibrator/NFM_calibrator_bundle.pth'
-                
-            self.calibrator = NFMCalibrator(path_to_calibrator, device=self.device)
+
+            self.calibrator = load_NFM_calibrator(path_to_calibrator, device=self.device) # direct or factor, from the bundle
+            flags = self.calibrator.model_flags
+
+            self.PSF_model = PSFModelNFM(
+                self.model_config,
+                multiple_obs       = False,
+                LO_NCPAs           = True,
+                chrom_defocus      = flags['chrom_defocus'],
+                anisotropic_jitter = flags['anisotropic_jitter'],
+                wing_kernel        = flags['wing_kernel'],
+                use_Moffat         = False,
+                model_type         = 'physics-based',
+                N_spline_nodes     = 5,
+                Z_mode_max         = 9,
+                device             = self.device,
+                λ_min              = self.λ_full.min().item() * 1e-9, # [m]
+                λ_max              = self.λ_full.max().item() * 1e-9, # [m]
+                num_λ_slices       = len(self.λ_full)
+            )
             _ = self.calibrator.check_compatibility(self.PSF_model)
             # Change PSF model parameters based on NN's predictions
             self.calibrator.calibrate(self.reduced_telemetry, self.PSF_model)
@@ -1418,11 +1422,17 @@ class MUSEObservation:
             raise ValueError("PSF model must be initialized before fine-tuning. Run InitSimulation() first.")
 
         if self.calibrator is None or calibrator_path is not None:
-            self.calibrator = NFMCalibrator(
+            self.calibrator = load_NFM_calibrator(
                 WEIGHTS_FOLDER / 'NFM_calibrator/NFM_calibrator_bundle.pth' if calibrator_path is None else calibrator_path,
                 device=self.device,
             )
             _ = self.calibrator.check_compatibility(self.PSF_model)
+
+        # The fine-tuning decodes the network outputs with the outputs transformer (_calibrator_prediction_to_PSF_inputs): the direct layout. The
+        # outputs of a factor network are corrections to telemetry-derived priors (FactorParameterization), which this path does not apply
+        if self.calibrator.bundle_type != 'direct':
+            raise ValueError(f"FineTuneCalibrator supports the direct calibrator only, the loaded one is '{self.calibrator.bundle_type}' "
+                             f"({self.calibrator.checkpoint_path.name})")
 
         calibrator = self.calibrator
         calibrator.net.train()
@@ -1564,7 +1574,16 @@ class MUSEObservation:
         model = model(x_) # generate the batch of PSFs
         LO_loss  = self._loss_LO(fit_weights) # LO static modes loss
         PSF_loss = self._loss_PSF(data, model, fit_weights=fit_weights) # loss related to PSF morphology
-        return LO_loss + PSF_loss
+        return LO_loss + PSF_loss + self._loss_wing()
+
+
+    def _loss_wing(self):
+        ''' Keeps the wing flux fraction in [0, 1] (a physical fraction), with the weights of STD_fitter.py '''
+        if not getattr(self.PSF_model, 'wing_kernel', False):
+            return torch.zeros((), device=self.cube_sparse.device, dtype=self.cube_sparse.dtype)
+
+        wing_f = self.PSF_model.inputs_manager['wing_frac_ctrl']
+        return (self.force_positive_coef(wing_f) + self.force_positive_coef(1.0 - wing_f) * 1e2) * 0.025
 
 
     def _select_optimizable_variables(self, fit_params):
@@ -1574,6 +1593,7 @@ class MUSEObservation:
         
         # Determine which parameters must be fitted
         PSF_params        = ['r0', 'dn', 'LO_coefs', 'F_ctrl', 'J_ctrl', 'L0', 'wind_speed_single', 'wind_dir_single', 'Cn2_weights',
+                             'J_aniso', 'J_angle', 'wing_frac_ctrl', 'chrom_defocus_ctrl', # anisotropic jitter / wing / chromatic defocus regimes
                              'alpha_x_ctrl', 'alpha_y_ctrl', 'beta_ctrl', 'theta', # pixel-space Moffat parameters
                              'amp', 'b', 'alpha', 'beta', 'ratio']  # Moffat PSD params (PSFAO / hybrid modes)
         astrometry_params = ['dx_ctrl', 'dy_ctrl']
@@ -2684,7 +2704,7 @@ class MUSEObservation:
         # Restore the calibrator from its own checkpoint bundle (weights not duplicated in the OB state)
         if state.get('calibrator_path') is not None:
             try:
-                self.calibrator = NFMCalibrator(state['calibrator_path'], device=device)
+                self.calibrator = load_NFM_calibrator(state['calibrator_path'], device=device)
             except Exception as e:
                 warnings.warn(f"Could not reload calibrator from '{state['calibrator_path']}': {e}")
         else:

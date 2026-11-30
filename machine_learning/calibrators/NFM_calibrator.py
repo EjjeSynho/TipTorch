@@ -250,10 +250,13 @@ class SmallCalibratorNet(nn.Module):
         self._initialize_weights()
 
     def _initialize_weights(self):
+        """(Re-)initializes every layer: also a fresh start for a trained network (the members of a seed ensemble)."""
         for m in self.modules():
             if isinstance(m, nn.Linear):
                 nn.init.xavier_uniform_(m.weight, gain=0.5)
                 nn.init.zeros_(m.bias)
+            elif isinstance(m, nn.LayerNorm):
+                m.reset_parameters()
 
     def forward(self, x):
         return self.network(x)
@@ -265,6 +268,30 @@ class SmallFactorNet(SmallCalibratorNet):
         super()._initialize_weights()
         nn.init.zeros_(self.network[-1].weight)
         nn.init.zeros_(self.network[-1].bias)
+
+
+class CalibratorEnsemble(nn.Module):
+    """Seed ensemble: identical networks trained with different seeds (train_NFM_calibrator.py, "ensemble" section of the config), the
+    output is the mean of theirs in the normalized output space."""
+    def __init__(self, members):
+        super().__init__()
+        self.members = nn.ModuleList(members)
+
+    def forward(self, x):
+        return torch.stack([net(x) for net in self.members]).mean(dim=0)
+
+
+def ensemble_state_dict(member_states) -> dict:
+    """State dict of the CalibratorEnsemble of networks with the given state dicts."""
+    return {f'members.{i}.{key}': val for i, state in enumerate(member_states) for key, val in state.items()}
+
+
+def calibrator_network(bundle_state: dict, device) -> nn.Module:
+    """The network of a calibrator bundle in eval mode: one SmallCalibratorNet, or the CalibratorEnsemble of its N_members networks."""
+    nets = [SmallCalibratorNet(**bundle_state['net_arch']) for _ in range(bundle_state.get('N_members', 1))] # no entry: saved before the ensembles
+    net  = nets[0] if len(nets) == 1 else CalibratorEnsemble(nets)
+    net.load_state_dict(bundle_state['net_state_dict'])
+    return net.to(device).eval()
 
 
 # ── Inference ─────────────────────────────────────────────────────────────────
@@ -286,9 +313,7 @@ class NFMCalibrator:
             raise TypeError(f"{type(self).__name__} cannot load a '{state['calibrator_type']}' calibrator bundle ({self.checkpoint_path.name}): "
                             "use load_NFM_calibrator(bundle_path, device), which selects NFMCalibrator / NFMFactorCalibrator from the bundle")
 
-        self.net = SmallCalibratorNet(**state['net_arch']).to(device)
-        self.net.load_state_dict(state['net_state_dict'])
-        self.net.eval()
+        self.net = calibrator_network(state, device) # one network or a seed ensemble
 
         self.outputs_transformer    = InputsTransformer.load(data=state['outputs_transformer'])
         self.telemetry_preprocessor = load_telemetry_preprocessor(state) # scaler + imputer of the inputs
@@ -342,8 +367,8 @@ class NFMCalibrator:
         """PSF-model parameters from telemetry already scaled and imputed, [N, N_features] or one vector; LO_coefs with a zero phase bump."""
         tel = torch.as_tensor(telemetry_vector, dtype=torch.float32, device=self.device)
         tel = tel.unsqueeze(0) if tel.ndim == 1 else tel
-        if tel.ndim != 2 or tel.shape[-1] != self.net.network[0].in_features:
-            raise ValueError(f"Prepared telemetry must have shape [N, {self.net.network[0].in_features}], got {tuple(tel.shape)}.")
+        if tel.ndim != 2 or tel.shape[-1] != len(self.features):
+            raise ValueError(f"Prepared telemetry must have shape [N, {len(self.features)}], got {tuple(tel.shape)}.")
 
         x = self._params_from_pred(self.net(tel), tel)
         if 'LO_coefs' in x: # the phase bump is not predicted
@@ -602,7 +627,8 @@ class NFMCalibratorTrainer:
     calibrator          network [B, N_features] telemetry -> [B, N_net_outputs]
     dataset             NFMDataset (or compatible), split by the train / val indices of its cache unless train_idx / val_idx are given
     outputs_transformer stacks / unstacks the calibrator outputs
-    lambda_step         1: every forward pass at all the wavelengths; > 1: interleaved wavelength subsets, to limit the GPU memory
+    lambda_step         1: every forward pass at all the wavelengths; > 1: interleaved wavelength subsets, to limit the GPU memory (about
+                        1 / lambda_step of it, same loss and gradients as the full pass for a loss that is a mean over the wavelengths)
     fitted_keys         inputs set per sample to the values of the fitted dataset (e.g. the astrometry dx_ctrl / dy_ctrl), not optimized
     fitted_shared_keys  inputs set in the PSF model to one dataset-wide value (the medians of the fits, see build_NFM_trainer)
     loss_cfg            the "loss" section of the training config
@@ -650,18 +676,8 @@ class NFMCalibratorTrainer:
         self.train_loader = self._make_loader(self.train_idx, shuffle=True)
         self.val_loader   = self._make_loader(self.val_idx,   shuffle=False)
 
-        # Wavelength sets of the forward passes: all at once, or lambda_step interleaved subsets, each with the first and the last wavelength
         self.lambda_full = PSF_model.λ_sim.clone()
-        if lambda_step == 1:
-            self.lambda_id_sets = [list(range(dataset.C))]
-        else:
-            last, self.lambda_id_sets = dataset.C - 1, []
-            
-            for offset in range(lambda_step):
-                ids = list(range(offset, last + 1, lambda_step))
-                if ids[0] > lambda_step // 2:         ids.insert(0, 0)
-                if last - ids[-1] > lambda_step // 2: ids.append(last)
-                self.lambda_id_sets.append(ids)
+        self.set_lambda_step(lambda_step)
 
         # Inputs taken from the PSF model and broadcast to the batch at every forward: the fitted shared keys and, among the inputs left to the
         # model, the ones its forward needs (MODEL_REQUIRED_INPUTS). The other inputs left to the model are not passed (see run_model)
@@ -708,6 +724,31 @@ class NFMCalibratorTrainer:
             groups.append({'params': list(self.optimized_params.values()), 'lr': self.lr * 0.1, 'weight_decay': 0.0})
         optimizer = optim.AdamW(groups, lr=self.lr)
         return optimizer, optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=0.5, patience=7, min_lr=1e-6)
+
+
+    def set_lambda_step(self, lambda_step):
+        """
+        Wavelength sets of the forward passes: all wavelengths at once (1), or lambda_step interleaved subsets, extended to the first / last
+        wavelength when they start / end further than half a step from it.
+        """
+        C = self.dataset.C
+        if lambda_step == 1:
+            self.lambda_id_sets = [list(range(C))]
+        else:
+            last, self.lambda_id_sets = C - 1, []
+
+            for offset in range(lambda_step):
+                ids = list(range(offset, last + 1, lambda_step))
+                if ids[0] > lambda_step // 2:         ids.insert(0, 0)
+                if last - ids[-1] > lambda_step // 2: ids.append(last)
+                self.lambda_id_sets.append(ids)
+
+        # Per set, (the positions within it of the wavelengths it owns, their share of all wavelengths): every wavelength counts once in
+        # the loss, in the set of its offset (the first / last wavelength added to a set are computed, not counted)
+        self.lambda_loss_sets = []
+        for offset, ids in enumerate(self.lambda_id_sets):
+            own = [pos for pos, i in enumerate(ids) if i % lambda_step == offset]
+            self.lambda_loss_sets.append((own, len(own) / C))
 
 
     # ── PSF forward ───────────────────────────────────────────────────────────
@@ -871,6 +912,46 @@ class NFMCalibratorTrainer:
         return (w * per).sum() / (w.sum() + 1e-12)
 
 
+    def set_loss(self, s, PSF_data_b, PSF_pred_b, x_dict, **kwargs):
+        """
+        loss_fn of wavelength set s (PSF_pred_b: the model output at lambda_id_sets[s]) over the wavelengths the set owns, weighted by their
+        share of all wavelengths: the sum over the sets is the loss of the full pass (exactly for the legacy loss, a mean over wavelengths).
+        """
+        ids, (own, share) = self.lambda_id_sets[s], self.lambda_loss_sets[s]
+        if len(own) < len(ids):
+            PSF_pred_b, ids = PSF_pred_b[:, own], [ids[pos] for pos in own]
+        loss = self.loss_fn(PSF_data_b[:, ids], PSF_pred_b, x_dict, **kwargs)
+        return loss if share == 1.0 else loss * share
+
+
+    def backward_batch(self, x_dict, PSF_data_b, config_b, idxs_b, sample_weights=None):
+        """
+        Backpropagates the loss of a batch with the parameters x_dict (connected to the network and the optimized values): through the PSF
+        model one wavelength set at a time, the gradients with respect to the parameters accumulated, then once through the graph of
+        x_dict. The gradients are those of the full pass (one network pass, one dropout mask) at the memory of a single set. Returns the
+        loss, or None when it is not finite (nothing reaches the network then).
+        """
+        graph = {k: v for k, v in x_dict.items() if v.requires_grad}
+        grads = {k: torch.zeros_like(v) for k, v in graph.items()}
+        total = 0.0
+
+        for s, lambda_ids in enumerate(self.lambda_id_sets):
+            leaves     = {k: v.detach().requires_grad_(k in graph) for k, v in x_dict.items()}
+            PSF_pred_b = self.run_model(leaves, config_b, idxs_b, lambda_ids)
+            loss       = self.set_loss(s, PSF_data_b, PSF_pred_b, leaves, sample_weights=sample_weights)
+            if not torch.isfinite(loss):
+                return None
+            loss.backward()
+            for k in graph:
+                if leaves[k].grad is not None:
+                    grads[k] += leaves[k].grad
+            total += loss.item()
+            del PSF_pred_b, leaves, loss
+
+        torch.autograd.backward(list(graph.values()), [grads[k] for k in graph])
+        return total
+
+
     # ── Checkpoints ───────────────────────────────────────────────────────────
     def save_checkpoint(self, path, epoch, train_loss, val_loss):
         torch.save({'epoch': epoch, 'train_loss': train_loss, 'val_loss': val_loss, 'calibrator_state_dict': self.calibrator.state_dict(),
@@ -979,11 +1060,11 @@ class NFMCalibratorTrainer:
             if return_cubes:
                 NN_pred[pos], tel_vecs[pos] = x_pred.cpu(), tel_b.cpu()
 
-            for lambda_ids in self.lambda_id_sets: # every wavelength, in subsets to limit the memory
-                PSF_pred_b   = self.run_model(x_dict, config_b, idxs_b, lambda_ids)
-                total_loss  += self.loss_fn(PSF_data_b[:, lambda_ids], PSF_pred_b, x_dict).item() * len(idxs_b) # every sample counts equally
-                total_count += len(idxs_b)
-                
+            total_count += len(idxs_b)
+            for s, lambda_ids in enumerate(self.lambda_id_sets): # every wavelength, in subsets to limit the memory
+                PSF_pred_b  = self.run_model(x_dict, config_b, idxs_b, lambda_ids)
+                total_loss += self.set_loss(s, PSF_data_b, PSF_pred_b, x_dict).item() * len(idxs_b) # every sample counts equally
+
                 if return_cubes:
                     PSFs_pred[pos[:, None], lambda_ids] = PSF_pred_b.cpu()
                     PSFs_data[pos[:, None], lambda_ids] = PSF_data_b[:, lambda_ids].cpu()
@@ -1015,29 +1096,20 @@ class NFMCalibratorTrainer:
 
             for PSF_data_b, tel_b, _, config_b, idxs_b in train_loader:
                 self.optimizer.zero_grad()
-                batch_loss = 0.0
+                x_pred, x_dict = self._predict(tel_b)
+                # Backpropagated per wavelength set to limit the graph memory
+                batch_loss = self.backward_batch(x_dict, PSF_data_b, config_b, idxs_b, None if sample_weights is None else sample_weights[idxs_b])
+                del x_pred, x_dict
 
-                for lambda_ids in self.lambda_id_sets: # backpropagated per wavelength subset to limit the graph memory
-                    x_pred, x_dict = self._predict(tel_b)
-                    PSF_pred_b = self.run_model(x_dict, config_b, idxs_b, lambda_ids)
-                    loss = self.loss_fn(PSF_data_b[:, lambda_ids], PSF_pred_b, x_dict, None if sample_weights is None else sample_weights[idxs_b])
-
-                    if not torch.isfinite(loss): # reload the best checkpoint at a lower learning rate
-                        if not nan_recovery or nan_count >= max_nan_recoveries:
-                            raise ValueError(f"NaN loss after {nan_count} recovery attempt(s)")
-                        nan_count, nan_epoch = nan_count + 1, True
-                        logger.error(f"NaN at epoch {epoch}, recovery {nan_count}/{max_nan_recoveries}")
-                        self.load_checkpoint(checkpoint_path)
-                        for pg in self.optimizer.param_groups:
-                            pg['lr'] *= 0.7
-                        self.optimizer.zero_grad(set_to_none=True)
-                        break
-
-                    loss.backward()
-                    batch_loss += loss.item()
-                    del PSF_pred_b, x_pred, x_dict, loss
-
-                if nan_epoch:
+                if batch_loss is None: # not finite: reload the best checkpoint at a lower learning rate
+                    if not nan_recovery or nan_count >= max_nan_recoveries:
+                        raise ValueError(f"NaN loss after {nan_count} recovery attempt(s)")
+                    nan_count, nan_epoch = nan_count + 1, True
+                    logger.error(f"NaN at epoch {epoch}, recovery {nan_count}/{max_nan_recoveries}")
+                    self.load_checkpoint(checkpoint_path)
+                    for pg in self.optimizer.param_groups:
+                        pg['lr'] *= 0.7
+                    self.optimizer.zero_grad(set_to_none=True)
                     break
 
                 # A NaN in the backward pass of the PSF model (one bad parameter set in the batch) leaves the loss finite but the gradients
@@ -1145,7 +1217,7 @@ class NFMCalibratorTrainer:
 
     @torch.no_grad()
     def _evaluate_per_sample_losses(self, loader):
-        """(dataset positions, the PSF loss of every sample averaged over the wavelength sets) of a loader."""
+        """(dataset positions, the PSF loss of every sample over all wavelengths) of a loader."""
         self.calibrator.eval()
         global_ids = np.asarray(loader.dataset.indices if isinstance(loader.dataset, Subset) else range(len(loader.dataset)), dtype=int)
         losses     = {int(i): [] for i in global_ids}
@@ -1153,14 +1225,14 @@ class NFMCalibratorTrainer:
         for PSF_data_b, tel_b, _, config_b, idxs_b in loader:
             x_pred, x_dict = self._predict(tel_b)
             
-            for lambda_ids in self.lambda_id_sets:
+            for s, lambda_ids in enumerate(self.lambda_id_sets):
                 PSF_pred_b = self.run_model(x_dict, config_b, idxs_b, lambda_ids)
-                per = self.loss_fn(PSF_data_b[:, lambda_ids], PSF_pred_b, x_dict, return_per_sample=True)
-                
+                per = self.set_loss(s, PSF_data_b, PSF_pred_b, x_dict, return_per_sample=True)
+
                 for i, loss in zip(idxs_b.tolist(), per.tolist()):
                     losses[i].append(loss)
-                    
-        return global_ids, np.array([np.mean(losses[int(i)]) for i in global_ids], dtype=np.float32)
+
+        return global_ids, np.array([np.sum(losses[int(i)]) for i in global_ids], dtype=np.float32)
 
 
     # ── Fine-tuning of selected outputs ───────────────────────────────────────
@@ -1197,12 +1269,12 @@ class NFMCalibratorTrainer:
                 if not tuned.all(): # soft fix: the untuned outputs are kept close to the frozen reference
                     (self.calibrator(tel_b)[:, ~tuned] - x_ref[:, ~tuned]).pow(2).mean().mul(100.0).backward()
 
-                for lambda_ids in self.lambda_id_sets: # a fresh forward pass per wavelength set to limit the memory
-                    x_dict     = self._params_from_pred(torch.where(tuned, self.calibrator(tel_b), x_ref), tel_b) # the reference outside the tuned outputs
-                    PSF_pred_b = self.run_model(x_dict, config_b, idxs_b, lambda_ids)
-                    self.loss_fn(PSF_data_b[:, lambda_ids], PSF_pred_b, x_dict).backward()
-                    del PSF_pred_b, x_dict
-                    
+                x_dict = self._params_from_pred(torch.where(tuned, self.calibrator(tel_b), x_ref), tel_b) # the reference outside the tuned outputs
+                if self.backward_batch(x_dict, PSF_data_b, config_b, idxs_b) is None: # not finite: no step for this batch
+                    opt.zero_grad()
+                    continue
+                del x_dict
+
                 opt.step()
 
             val_loss = self.validate()
@@ -1217,12 +1289,15 @@ class NFMCalibratorTrainer:
 
 
     # ── Calibrator bundle ─────────────────────────────────────────────────────
-    def save_calibrator(self, path):
+    def save_calibrator(self, path, member_states=None):
         """
         Export a self-contained calibrator bundle loadable by NFMCalibrator: the telemetry resources of the distributed bundle (stages 1-2,
         see data_processing/NFM_bundle.py) with the calibrator on top (stage 3). The telemetry preprocessor and the Cn2 grid are the ones
         of the dataset cache, i.e. the ones the calibrator was trained with. install_calibrator copies the result into the distributed bundle.
+
+        member_states: the network state dicts of a seed ensemble (CalibratorEnsemble), the trainer's network when omitted.
         """
+        member_states = list(member_states or [self.calibrator.state_dict()])
         resources = telemetry_resources()
         if 'archive_telemetry' not in resources or 'median_Cn2_profile' not in resources:
             logger.warning(f'{BUNDLE_PATH} has no telemetry resources (LGS / IRLOS tables, median Cn2 profile): the bundle will not be '
@@ -1230,7 +1305,8 @@ class NFMCalibratorTrainer:
         state = {
             **resources,
             'calibrator_type':        self.calibrator_type,
-            'net_state_dict':         self.calibrator.state_dict(),
+            'net_state_dict':         member_states[0] if len(member_states) == 1 else ensemble_state_dict(member_states),
+            'N_members':              len(member_states), # > 1: seed ensemble, NFMCalibrator averages the outputs of the networks
             'net_arch':               {'n_features': self.N_features, 'n_outputs': self.N_net_outputs,
                                        'hidden_dim': self.calibrator.network[0].out_features, 'dropout_rate': self.calibrator.network[3].p},
             'input_feature_names':    self.dataset.features,
@@ -1247,7 +1323,7 @@ class NFMCalibratorTrainer:
             **self._extra_state(),
         }
         torch.save(_to_cpu(state), path)
-        logger.info(f"Calibrator bundle saved -> {path}")
+        logger.info(f"Calibrator bundle saved -> {path}" + (f" (ensemble of {len(member_states)} networks)" if len(member_states) > 1 else ""))
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

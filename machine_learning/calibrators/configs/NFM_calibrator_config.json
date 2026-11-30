@@ -22,11 +22,18 @@
     "num_epochs": 20,
     "lr": 0.001
   },
+  "ensemble": {
+    "enabled": true,
+    "extra_seeds": [
+      44,
+      45
+    ]
+  },
   "model": {
     "LO_NCPAs": true,
     "chrom_defocus": false,
-    "anisotropic_jitter": true,
-    "wing_kernel": true,
+    "anisotropic_jitter": false,
+    "wing_kernel": false,
     "use_Moffat": false,
     "retain_PSDs": false,
     "N_spline_nodes": 5,
@@ -39,8 +46,6 @@
     "predicted_keys": [
       "F_ctrl",
       "J_ctrl",
-      "J_aniso",
-      "wing_frac_ctrl",
       "r0",
       "L0",
       "dn",
@@ -54,12 +59,7 @@
       "dx_ctrl",
       "dy_ctrl"
     ],
-    "fitted_shared_keys": [
-      "J_angle",
-      "wing_width",
-      "wing_width_t",
-      "wing_angle"
-    ]
+    "fitted_shared_keys": []
   },
   "trainer": {
     "lr": 0.01,

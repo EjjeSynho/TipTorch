@@ -208,7 +208,21 @@ from tiptorch.PSF_models.NFM_wrapper import PSFModelNFM
 
 model_cache = data_folder / f"metadata/PSF_model_predicted_{ob.model_type}_{cube_path.stem}.pt"
 
-if model_cache.exists():
+# Saved models are reused only if they belong to the current state: the same J [mas] gives a 1.33x wider jitter kernel since 2026-10-08
+# (TipTorch.JitterKernel), so older saves describe another PSF, and a saved prediction must be newer than the installed calibrator. Stale
+# files are kept (renamed with a .stale suffix) instead of being overwritten: the June 2026 ones are also in metadata/archive_2026-06
+from datetime import datetime
+
+def reusable_cache(path, newer_than=datetime(2026, 10, 8).timestamp()):
+    if not path.exists():
+        return False
+    if path.stat().st_mtime > newer_than:
+        return True
+    path.rename(path.with_suffix('.pt.stale'))
+    print(f"{path.name} predates the current PSF model / calibrator: renamed to .stale, not loaded")
+    return False
+
+if reusable_cache(model_cache, newer_than=max(datetime(2026, 10, 8).timestamp(), Path(ob.calibrator.checkpoint_path).stat().st_mtime)):
     print("Loading PSF model from cache...")
     model_data = torch.load(model_cache)
     ob.PSF_model = PSFModelNFM.load(model_data, device=ob.device, config=ob.model_config)
@@ -224,7 +238,7 @@ from tiptorch.PSF_models.NFM_wrapper import PSFModelNFM
 
 model_cache = data_folder / f"metadata/PSF_model_fitted_{ob.model_type}_{cube_path.stem}.pt"
 
-if model_cache.exists():
+if reusable_cache(model_cache):
     print("Loading PSF model from cache...")
     model_data = torch.load(model_cache)
     ob.PSF_model = PSFModelNFM.load(model_data, device=ob.device, config=ob.model_config)
@@ -240,13 +254,16 @@ else:
 ob.FitPSFModel(fit=['astrometry'], repeat=1, max_iter=200)
 
 #%%
-field_disentangled = ob.SimulateField(full_spectrum=False, disentangle_spectra=False, force_cpu=False)
-
-# field_disentangled = ob.SimulateField(full_spectrum=False, disentangle_spectra=False, force_cpu=False)
-data_img = ob.cube_sparse.clone() - ob.background_sparse.view(ob.N_wvl, 1, 1)
+# First pass: the fluxes and the background are solved together (a bg_prior, when set above, fixes the background). Without the
+# disentangling here (disentangle_spectra=False), the residue below is taken against the crude core-extracted spectra and the background
+# comes out 5-10 counts too low in the blue: the flux fit then inflates the sources to explain the pedestal and the stacked model peak
+# ends up 20-30 % too bright at 485 nm (2026-11-29)
+field_disentangled = ob.SimulateField(full_spectrum=False, disentangle_spectra=True, force_cpu=False)
 
 #%%
-residue_sparse = (ob.cube_sparse - field_disentangled) * ob.valid_mask
+# Background left between the sources once the model AND the current background are removed. SimulateField returns the field without
+# the background, so it is subtracted here as well: otherwise the correction contains the background itself and bg_testo counts it twice
+residue_sparse = (ob.cube_sparse - field_disentangled - ob.background_sparse.view(ob.N_wvl, 1, 1)) * ob.valid_mask
 bg_correct = ob.ExtractBackgroundFromResidue(residue_sparse, min_radius=2, max_radius=22, border_margin = 30, regime='median', show=True)
 bg_testo = ob.background_sparse + bg_correct.squeeze()
 
@@ -255,8 +272,8 @@ ob.bg_prior = bg_testo
 ob.background_sparse *= 0.0
 
 field_disentangled = ob.SimulateField(full_spectrum=False, disentangle_spectra=True, force_cpu=False)
-# field_disentangled = ob.SimulateField(full_spectrum=False, disentangle_spectra=False, force_cpu=False)
-data_img = ob.cube_sparse.clone() #- ob.background_sparse.view(ob.N_wvl, 1, 1)
+# The model field carries no background: remove it from the data too, so that the profiles and the error metrics below compare like with like
+data_img = ob.cube_sparse.clone() - ob.background_sparse.view(ob.N_wvl, 1, 1)
 
 #%%
 from tools.multisources import DisplaySpectralCube, PlotSourcesProfiles, extract_ROIs, add_ROIs
