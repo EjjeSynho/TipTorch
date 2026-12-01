@@ -78,6 +78,9 @@ def load_observation(cube: str, device) -> MUSEObservation:
     sources.columns = ['x_peak', 'y_peak', 'peak_value']
     sources[['x_peak', 'y_peak']] = sources[['x_peak', 'y_peak']] * 1e3 / 25.0 + ob.field_center
     sources['weight'] = 1.0
+    if not pd.api.types.is_integer_dtype(sources.index): # catalog labels such as 'R0012465' (d33feab3, fb6f4016): MUSEObservation needs integer IDs
+        sources['name'] = sources.index.astype(str)
+        sources.index   = pd.RangeIndex(len(sources), name='ID')
     ob.sources_table = sources
     return ob
 

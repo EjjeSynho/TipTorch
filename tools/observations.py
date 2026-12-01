@@ -19,7 +19,7 @@ from tqdm import tqdm
 from typing import Optional
 from pathlib import Path
 from datetime import datetime
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from matplotlib.colors import LogNorm
 from astropy.io import fits
 from astropy.wcs import WCS, FITSFixedWarning
@@ -31,6 +31,7 @@ from fitting.PSF_optimizer import OptimizePSFModel
 from tiptorch.PSF_models.NFM_wrapper import PSFModelNFM
 from tiptorch.PSF_models.NFM_Moffat import MoffatPSFModelNFM
 from tiptorch.tools.utils import mask_square, generate_random_colors, rad2mas, rad2arc
+from tools.plotting import _cube_to_RGB_array, equalization_levels
 from tools.multisources import (
     add_ROIs,
     AddSources,
@@ -53,13 +54,37 @@ class FitWeights:
     per_src:    torch.Tensor
     spectral:   torch.Tensor
     total:      torch.Tensor
-    phase_bump: float
-    LO:         float
-    MSE:        float = 900.0
-    MAE:        float = 2.6
-    log:        float = 500.0
-    positive:   float = 2.0
-    unit_flux:  float = 0.2
+    phase_bump: float # positivity of the phase bump (1.5e-4; 1e3 with suppress_bump_flag)
+    LO:         float # L2 of the LO aberrations and positivity of the defocus (1e-7; 1e3 with suppress_LO_flag)
+    MSE:        float = 900.0 # squared residuals: the core and the inner halo
+    MAE:        float = 2.6   # absolute residuals
+    log:        float = 500.0 # squared log-ratio: every pixel by its relative error, the outer halo
+    positive:   float = 2.0   # model above the data (against over-subtraction); where the noise dominates it holds the model under the data
+    unit_flux:  float = 0.2   # F close to 1
+    pixel:      Optional[torch.Tensor] = None # [N_wvl, H, W] weights of the residuals of the MSE / MAE / log terms (AO_weight), None = uniform
+
+# The weights FitPSFModel(loss_weights=...) can change
+LOSS_WEIGHT_TERMS = ('MSE', 'MAE', 'log', 'positive', 'unit_flux', 'LO', 'phase_bump')
+
+# Faint NGS (MUSEObservation(faint_NGS_jitter=True)). The calibrator is trained on STD stars; for an NGS fainter than the faintest of them
+# at the same IRLOS frame rate, the photon noise of the tip-tilt sensing adds a jitter it does not predict. The predicted jitter gets, in
+# quadrature, J_NGS = FAINT_NGS_JITTER_REF * sqrt(10**(0.4 (m - m_floor)) - 1): the photon-noise jitter (proportional to 1 / sqrt(flux))
+# beyond what the calibrator learned at m_floor. m is the J magnitude from the IRLOS flux ('NGS mag (from ph.)', what the calibrator sees).
+# m_floor per IRLOS frame rate [Hz]: at 200 Hz (the regime of faint NGS) the training set has 13 high-gain stars, none fainter than 15.8;
+# at 500 Hz it reaches 17.8, and the calibrator predicts part of the rise of the jitter up to there. FAINT_NGS_JITTER_REF is fitted on the
+# lensed quasars J0957, J0259 and J0144 (J = 17.2-18.4 at 200 Hz): the law gives their fitted jitter excess (15-29 mas) within 10 %.
+FAINT_NGS_MAG_FLOOR  = {200: 15.5, 500: 17.8} # J magnitude from the IRLOS flux, per IRLOS frame rate
+FAINT_NGS_MAG_FLOOR_OTHER = 15.5              # other or unknown frame rates
+FAINT_NGS_JITTER_REF = 8.0                    # [mas]
+
+# Rendering of the field plots (MUSEObservation.display): the scale, and per spectral regime the colour settings of DisplaySpectralCube.
+# vmin is the floor of the 'log' / 'linear' scales; noise_sigma the noise floor of 'equalize' (see tools.plotting.equalization_levels).
+# The MUSE range is mapped onto the visible one (false colours).
+DISPLAY_DEFAULTS = {
+    'scale':  'log', # 'log', 'linear' or 'equalize' (histogram equalization of the brightness above the sky noise)
+    'sparse': {'saturation': 1.25, 'contrast': 1.25, 'wb_shift': -0.2, 'mg_shift': 0.075, 'vmin': 0.1,  'noise_sigma': 3.0},
+    'full':   {'saturation': 1.25, 'contrast': 1.25, 'wb_shift': -0.3, 'mg_shift': 0.15,  'vmin': 0.75, 'noise_sigma': 3.0},
+}
 
 
 @dataclass
@@ -107,13 +132,22 @@ class MUSEObservation:
         PSF_size:   int = 64, 
         model_type: str = 'TipTorch',
         device: None | torch.device = default_device,
-        bad_voxels: bool | dict = True
+        bad_voxels: bool | dict = True,
+        λ_stride:   int = 1,
+        faint_NGS_jitter: bool = True,
     ):
         """
         bad_voxels: detect the bad voxels of the cube when it is loaded (detect_bad_voxels in data_processing/MUSE_data_utils.py: junk
         with an abnormal STAT variance, isolated spikes and dips, flickering bright pixels). They are removed from the sparse cube and get
         zero weight in mask_full; the full cube itself is not modified. A dict overrides the detector defaults (BAD_VOXEL_DEFAULTS),
         False switches the detection off.
+
+        λ_stride: how the full-spectrum PSFs are computed (see the λ_stride property): 1 simulates every slice, N simulates one slice in N
+        and interpolates the others.
+
+        faint_NGS_jitter: for an NGS fainter than the calibrator's training stars at the same IRLOS frame rate (J > 15.5 at 200 Hz,
+        > 17.8 at 500 Hz, from the IRLOS flux), add the jitter of its photon noise to the prediction (see FAINT_NGS_JITTER_REF). Applied
+        when the model is built from the prediction; nothing changes for a brighter NGS.
         """
         
         self.raw_path   = raw_path
@@ -140,9 +174,15 @@ class MUSEObservation:
 
         # The number of λ slices simulated per batch for the full-spectrum simulation
         self.λ_batch_size = 100
+        # One slice simulated per λ_stride slices of the full spectrum, the others interpolated (1 = every slice simulated)
+        self.λ_stride = λ_stride
+        self._λ_stride_spectra = None # the λ_stride of the PSFs the full spectra were last disentangled with (provenance)
         # Whether the '*_true' spectra come from disentangling with the current PSF model and sources ('sparse' / 'full' regime)
         self._disentangled = {'sparse': False, 'full': False}
         self.bg_prior = None
+        # Jitter [mas] added in quadrature to the prediction for a faint NGS (see _apply_faint_NGS_jitter); 0 when none
+        self.faint_NGS_jitter = faint_NGS_jitter
+        self.NGS_jitter = 0.0
         
         self.PSF_model = None
         self.hot_pixel_table = None
@@ -195,6 +235,45 @@ class MUSEObservation:
     @is_disentangled.setter
     def is_disentangled(self, value: bool) -> None:
         self._disentangled = {'sparse': bool(value), 'full': bool(value)}
+
+
+    @property
+    def λ_stride(self) -> int:
+        """
+        How the full-spectrum PSFs are computed, in SimulateField(full_spectrum=True), GetPSFs / Export(spectral='full') and
+        SimulatePSFAtPosition(full_spectrum=True): 1 simulates every slice of the cube; N > 1 simulates one slice in N and interpolates
+        the PSFs linearly along the wavelength in between (PSFModelNFM.SimulateSpectralRangeInterpolated). The simulated slices are the
+        same whatever the wavelength batching, so a batched simulation equals a one-shot one.
+
+        Against the exact simulation, the relative L2 error of the PSF slices is 2e-6 / 1e-5 / 5e-5 at most for 3 / 9 / 27 (one source,
+        64 px), and the disentangled spectra of J0259-0901 change by 5e-6 / 3e-5 / 8e-5 of their median flux at most. GetPSFs(spectral=
+        'full') is 2.7x / 5x / 8.5x faster there; SimulateField(full_spectrum=True) gains little with a few sources (1.1x for 3 sources:
+        the disentangling itself dominates), more in a crowded field. See tests/test_MUSE_OB_interpolated_spectrum.py.
+
+        Every method that takes λ_stride uses this value when given None. A PSF model without an interpolated simulation (Moffat)
+        simulates every slice.
+        """
+        return self._λ_stride
+
+    @λ_stride.setter
+    def λ_stride(self, value: int) -> None:
+        self._λ_stride = self._valid_λ_stride(value)
+
+
+    @staticmethod
+    def _valid_λ_stride(value) -> int:
+        if isinstance(value, bool) or int(value) != value or value < 1:
+            raise ValueError(f"λ_stride must be a positive integer, got {value!r}.")
+        return int(value)
+
+
+    def _resolve_λ_stride(self, λ_stride=None) -> int:
+        """
+        The λ_stride a call actually uses (and records): its own value, or the one of the observation (self.λ_stride) when None; 1 when
+        the PSF model has no interpolated full-spectrum simulation (Moffat). Call it once the model is built.
+        """
+        λ_stride = self.λ_stride if λ_stride is None else self._valid_λ_stride(λ_stride)
+        return λ_stride if hasattr(self.PSF_model, 'SimulateSpectralRangeInterpolated') else 1
 
 
 
@@ -1147,6 +1226,50 @@ class MUSEObservation:
         return self.calibrator
 
 
+    def _telemetry_value(self, column: str) -> Optional[float]:
+        ''' A finite number of the reduced telemetry, None if absent '''
+        telemetry = getattr(self, 'reduced_telemetry', None)
+        if telemetry is None or column not in telemetry.columns or len(telemetry) == 0:
+            return None
+        try:
+            value = float(telemetry[column].iloc[0])
+        except (TypeError, ValueError):
+            return None
+        return value if np.isfinite(value) else None
+
+
+    @property
+    def NGS_mag(self) -> Optional[float]:
+        ''' J magnitude of the NGS from the IRLOS flux: 'NGS mag (from ph.)' as the calibrator sees it, else the one of the IRLOS images
+            of the raw file ('NGS mag (from 2x2)', 0.16 mag brighter on the median of the STD stars); None if unknown '''
+        mag = self._telemetry_value('NGS mag (from ph.)')
+        return mag if mag is not None else self._telemetry_value('NGS mag (from 2x2)')
+
+
+    def _faint_NGS_jitter(self) -> float:
+        ''' The jitter [mas] of a faint NGS beyond what the calibrator learned (see FAINT_NGS_JITTER_REF): 0 within its training range or
+            for an unknown magnitude '''
+        mag, rate = self.NGS_mag, self._telemetry_value('frequency')
+        floor = FAINT_NGS_MAG_FLOOR.get(int(round(rate)), FAINT_NGS_MAG_FLOOR_OTHER) if rate is not None else FAINT_NGS_MAG_FLOOR_OTHER
+        if mag is None or mag <= floor:
+            return 0.0
+        return FAINT_NGS_JITTER_REF * float(np.sqrt(10 ** (0.4 * (mag - floor)) - 1))
+
+
+    def _apply_faint_NGS_jitter(self) -> None:
+        ''' Adds the faint-NGS jitter in quadrature to the jitter of the PSF model (at every λ node); records it in self.NGS_jitter '''
+        self.NGS_jitter = 0.0
+        names = self.PSF_model.get_param_names()
+        name = 'J_ctrl' if 'J_ctrl' in names else 'J' if 'J' in names else None
+        if not self.faint_NGS_jitter or name is None:
+            return
+        self.NGS_jitter = self._faint_NGS_jitter()
+        if self.NGS_jitter > 0:
+            with torch.no_grad():
+                J = self.PSF_model.inputs_manager[name]
+                self.PSF_model.inputs_manager[name] = torch.sqrt(J**2 + self.NGS_jitter**2)
+
+
     def InitSimulation(self, path_to_calibrator: str|Path|None = None) -> None:
         """
         Builds the PSF model for the current sources and sets it to the calibrator prediction from the OB telemetry.
@@ -1158,6 +1281,7 @@ class MUSEObservation:
         path_to_calibrator: a calibrator bundle; None reuses the calibrator already loaded, or loads the installed NFM bundle.
         """
         self._ensure_sources()
+        self.NGS_jitter = 0.0 # set by _apply_faint_NGS_jitter for the physical model
 
         # The model config is also updated to simulate only sparse λs
         self.model_config['sources_science']['Wavelength'] = torch.tensor(self.λ_sparse, device=self.device, dtype=torch.float32) * 1e-9 #[m]
@@ -1192,6 +1316,8 @@ class MUSEObservation:
             _ = self.calibrator.check_compatibility(self.PSF_model)
             # Change PSF model parameters based on NN's predictions
             self.calibrator.calibrate(self.reduced_telemetry, self.PSF_model)
+            # The calibrator has not learned the jitter of an NGS fainter than its training stars
+            self._apply_faint_NGS_jitter()
 
             # Disable optimization of some variables
             self.PSF_model.inputs_manager.set_optimizable('bg_ctrl',  False)
@@ -1445,7 +1571,69 @@ class MUSEObservation:
         self.PSF_model.inputs_manager['F_norm'] *= F_mean_correction
 
 
-    def _compute_fitting_weights(self) -> FitWeights:
+    @staticmethod
+    def _valid_loss_weights(loss_weights) -> dict:
+        ''' The loss_weights of FitPSFModel as a dict {term: weight}, with the terms and the values checked '''
+        if loss_weights is None:
+            return {}
+        if not isinstance(loss_weights, dict):
+            raise TypeError(f"loss_weights must be a dict {{term: weight}}, e.g. {{'positive': 0.5}}, not {type(loss_weights).__name__}.")
+        unknown = set(loss_weights) - set(LOSS_WEIGHT_TERMS)
+        if unknown:
+            raise ValueError(f"Unknown loss term(s) {sorted(unknown)}: use {list(LOSS_WEIGHT_TERMS)}.")
+        valid = {}
+        for term, weight in loss_weights.items():
+            if isinstance(weight, bool) or not isinstance(weight, (int, float, np.integer, np.floating)) or not np.isfinite(weight) or weight < 0:
+                raise ValueError(f"The weight of '{term}' must be a finite number >= 0, got {weight!r}.")
+            valid[term] = float(weight)
+        return valid
+
+
+    def _valid_λ_weights(self, λ_weights) -> Optional[list]:
+        ''' λ_weights of FitPSFModel as one weight per sparse wavelength (ob.λ_sparse), None if uniform '''
+        if λ_weights is None:
+            return None
+        λ_sparse = np.ravel(self.λ_sparse).astype(float)
+        if isinstance(λ_weights, dict): # {wavelength [nm]: weight}, matched to the nearest sparse wavelength; the others keep 1
+            weights, tolerance = np.ones(len(λ_sparse)), np.diff(λ_sparse).min() / 2
+            for λ, weight in λ_weights.items():
+                nearest = int(np.abs(λ_sparse - float(λ)).argmin())
+                if abs(λ_sparse[nearest] - float(λ)) > tolerance:
+                    raise ValueError(f"λ_weights: no sparse wavelength near {λ} nm (ob.λ_sparse: {np.round(λ_sparse).astype(int).tolist()} nm).")
+                weights[nearest] = weight
+        else:
+            weights = np.asarray(λ_weights, dtype=float).ravel()
+            if len(weights) != len(λ_sparse):
+                raise ValueError(f"λ_weights needs one weight per sparse wavelength ({len(λ_sparse)}: {np.round(λ_sparse).astype(int).tolist()} nm) "
+                                 f"or a dict {{nm: weight}}, got {len(weights)}.")
+        if not np.all(np.isfinite(weights)) or (weights < 0).any() or not (weights > 0).any():
+            raise ValueError(f"λ_weights must be finite, >= 0 and not all 0, got {weights.tolist()}.")
+        return weights.tolist()
+
+
+    def _control_radius(self) -> torch.Tensor:
+        ''' The AO control radius λ / (2 DM pitch) at the sparse wavelengths, [N_wvl] in pixels '''
+        pitch = float(torch.as_tensor(self.model_config['DM']['DmPitchs']).flatten()[0])                   # [m]
+        pixel_scale = float(torch.as_tensor(self.model_config['sensor_science']['PixelScale']).flatten()[0]) # [mas/pix]
+        λ = torch.as_tensor(np.ravel(self.λ_sparse), dtype=torch.float32, device=self.device) * 1e-9         # [m]
+        return λ / (2 * pitch) * rad2mas / pixel_scale
+
+
+    def _AO_region_map(self, subset: SourcesSubset, AO_weight: float) -> torch.Tensor:
+        ''' [N_wvl, H, W] weight AO_weight in the AO-corrected region of the fitted sources (0.25 r_c < r < r_c), 1 elsewhere, mean 1 '''
+        H, W = self.cube_sparse.shape[-2:]
+        yy, xx = torch.meshgrid(torch.arange(H, device=self.device, dtype=torch.float32),
+                                torch.arange(W, device=self.device, dtype=torch.float32), indexing='ij')
+        table = self.sources.table.iloc[list(subset.ids)]
+        r = torch.stack([torch.hypot(xx - x, yy - y) for x, y in zip(table['x_peak'], table['y_peak'])]).amin(dim=0) # to the nearest
+        ρ = r.unsqueeze(0) / self._control_radius().view(-1, 1, 1)
+        weights = 1.0 + (AO_weight - 1.0) * ((ρ > 0.25) & (ρ < 1.0)).float()
+        return weights / weights.mean()
+
+
+    def _compute_fitting_weights(self, loss_weights: Optional[dict] = None, λ_weights=None, AO_weight: float = 1.0) -> FitWeights:
+        ''' The weights of the fit loss (see FitWeights); loss_weights ({term: weight}) replaces the default weights of these terms,
+            λ_weights and AO_weight as in FitPSFModel '''
         # Compute loss weighting factors per source based on total flux per source
         src_fluxes  = torch.tensor(self.sources.table['peak_value'].to_numpy(), device=self.device, dtype=torch.float32)
         src_weights = torch.tensor(self.sources.table['weight'].to_numpy(),     device=self.device, dtype=torch.float32)
@@ -1472,16 +1660,32 @@ class MUSEObservation:
         # Weighted mean normalisation so loss stays within ~10⁰-10¹ range
         w_total = fit_relative.sum() / (fit_fluxes * fit_relative).sum()
 
-        return FitWeights(
+        λ_weights = self._valid_λ_weights(λ_weights)
+        if λ_weights is not None: # normalized to mean 1 over the wavelengths
+            λ_w = torch.tensor(λ_weights, device=self.device, dtype=torch.float32)
+            fit_spectral = fit_spectral * (λ_w / λ_w.mean()).view(1, -1, 1, 1)
+
+        AO_weight = self._valid_AO_weight(AO_weight)
+        weights = FitWeights(
             subset     = fit_subset,
             per_src    = fit_weights_normalized, #fit_weights,
             spectral   = fit_spectral,
             total      = w_total,
             LO         = 1e-7   if not self.suppress_LO_flag   else 1e3,
             phase_bump = 1.5e-4 if not self.suppress_bump_flag else 1e3,
-            positive   = 2.0,
-            unit_flux  = 0.2
         )
+        weights = replace(weights, **self._valid_loss_weights(loss_weights))
+        # Set after construction (and after replace, which only copies fields): works with a FitWeights class defined before the 'pixel'
+        # field existed, as IPython's autoreload keeps it in a running kernel
+        weights.pixel = self._AO_region_map(fit_subset, AO_weight) if AO_weight != 1.0 else None
+        return weights
+
+
+    @staticmethod
+    def _valid_AO_weight(AO_weight) -> float:
+        if isinstance(AO_weight, bool) or not isinstance(AO_weight, (int, float, np.integer, np.floating)) or not np.isfinite(AO_weight) or AO_weight < 0:
+            raise ValueError(f"AO_weight must be a finite number >= 0 (1 = uniform), got {AO_weight!r}.")
+        return float(AO_weight)
 
     
     def simulate_sparse(self, x=None, src_subset: Optional[SourcesSubset]=None, return_PSFs=False) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -1511,22 +1715,65 @@ class MUSEObservation:
         return add_ROIs(self.canvas_sparse * 0.0, PSFs, src_subset.slices_local, src_subset.slices_global), PSFs_, flux_normalization
 
 
+    def _simulate_spectral_range(
+        self,
+        λ_min        = None,
+        λ_max        = None,
+        src_ids      = None,
+        λ_batch_size = None,
+        sequential   = True,
+        verbose      = False,
+        force_cpu    = True,
+        λ_stride     = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """
+        Raw PSFs of the model over [λ_min, λ_max] of the full spectrum (metres, None = the respective end), as
+        PSFModelNFM.SimulateSpectralRange: every slice simulated for λ_stride = 1, one slice in λ_stride simulated and the others interpolated
+        otherwise (SimulateSpectralRangeInterpolated). λ_stride and λ_batch_size default to the ones of the observation. The model's inputs
+        are used as they are. Returns the PSFs [N_src_sim, N_λ_range, N_pix, N_pix] and the wavelengths [N_λ_range].
+        """
+        kwargs = dict(
+            λ_min        = λ_min,
+            λ_max        = λ_max,
+            src_ids      = src_ids,
+            λ_batch_size = self.λ_batch_size if λ_batch_size is None else λ_batch_size,
+            sequential   = sequential,
+            verbose      = verbose,
+            force_cpu    = force_cpu,
+        )
+        λ_stride = self._resolve_λ_stride(λ_stride)
+        if λ_stride > 1:
+            return self.PSF_model.SimulateSpectralRangeInterpolated(λ_stride=λ_stride, **kwargs)
+        return self.PSF_model.SimulateSpectralRange(**kwargs)
+
+
     @torch.no_grad()
-    def simulate_full(self, src_subset: Optional[SourcesSubset]=None, return_PSFs=False, λ_batch_size=None, force_cpu=True, verbose=False) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def simulate_full(
+        self,
+        src_subset: Optional[SourcesSubset] = None,
+        return_PSFs  = False,
+        λ_batch_size = None,
+        force_cpu    = True,
+        verbose      = False,
+        λ_stride     = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Does the same as simulate_sparse but for the full MUSE NFM spectrum. This is more memory-intensive and slower, so it's not used
         in the fitting hot-path. Also, when spectra disentangling is enabled for the full spectrum, this function isn't used, too.
+        λ_stride: see the λ_stride property (None = self.λ_stride).
         """
         if src_subset is None:
             src_subset = self.sources.select(None)
 
         all_selected = len(src_subset.ids) == self.N_src
-        # No inputs since SimulateFullSpectrum() fully relies on the inputs stored in the inputs_manager, which are already up-to-date
-        PSFs_full = self.PSF_model.SimulateFullSpectrum(
-            src_ids = None if all_selected else src_subset.ids,
-            λ_batch_size = self.λ_batch_size if λ_batch_size is None else λ_batch_size,
-            verbose = verbose,
-            force_cpu = force_cpu
+        # No inputs since the simulation fully relies on the inputs stored in the inputs_manager, which are already up-to-date
+        PSFs_full, _ = self._simulate_spectral_range(
+            src_ids      = None if all_selected else src_subset.ids,
+            λ_batch_size = λ_batch_size,
+            sequential   = True,
+            verbose      = verbose,
+            force_cpu    = force_cpu,
+            λ_stride     = λ_stride,
         )
         # Determine target device for all intermediate tensors
         target_device = 'cpu' if force_cpu else self.device
@@ -1558,11 +1805,13 @@ class MUSEObservation:
         λ_batch_size = None,
         force_cpu    = True,
         verbose      = False,
+        λ_stride     = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Simulate the field over a spectral sub-range of the full MUSE NFM spectrum.
-        Mirrors simulate_full but delegates to PSFModelNFM.SimulateSpectralRange so
-        only the requested wavelength slice is computed.
+        Mirrors simulate_full but delegates to PSFModelNFM.SimulateSpectralRange(Interpolated)
+        so only the requested wavelength slice is computed. With λ_stride > 1 the sub-range
+        is the corresponding part of the full-spectrum simulation (the same simulated slices).
 
         Parameters
         ----------
@@ -1582,6 +1831,8 @@ class MUSEObservation:
             Keep output tensors on CPU to avoid VRAM overflow.
         verbose : bool
             Show a progress bar over wavelength batches.
+        λ_stride : int or None
+            See the λ_stride property. Defaults to self.λ_stride.
 
         Returns
         -------
@@ -1594,16 +1845,16 @@ class MUSEObservation:
             src_subset = self.sources.select(None)
 
         all_selected = len(src_subset.ids) == self.N_src
-        batch_size   = λ_batch_size if λ_batch_size is not None else self.λ_batch_size
 
-        PSFs_range, λ_range = self.PSF_model.SimulateSpectralRange(
+        PSFs_range, λ_range = self._simulate_spectral_range(
             λ_min        = λ_min,
             λ_max        = λ_max,
             src_ids      = None if all_selected else src_subset.ids,
-            λ_batch_size = batch_size,
+            λ_batch_size = λ_batch_size,
             sequential   = sequential,
             verbose      = verbose,
             force_cpu    = force_cpu,
+            λ_stride     = λ_stride,
         )
 
         target_device = 'cpu' if force_cpu else self.device
@@ -1623,7 +1874,7 @@ class MUSEObservation:
 
         # Slice the source spectra to the same wavelength sub-range
         wvl_mask    = (self.PSF_model.λ_full >= λ_range[0]) & (self.PSF_model.λ_full <= λ_range[-1])
-        spectra_range = src_subset.spectra_full[:, wvl_mask].to(target_device)  # [N_src_sim, N_λ_range]
+        spectra_range = src_subset.spectra_full[:, wvl_mask.to(src_subset.spectra_full.device)].to(target_device)  # [N_src_sim, N_λ_range]
 
         PSFs_ = PSFs_range * (flux_normalization * spectra_range).view(-1, N_λ_range, 1, 1)
 
@@ -1642,7 +1893,12 @@ class MUSEObservation:
     # TODO: FIX WEIGHTING per sample
     def _loss_PSF(self, PSF_data: torch.Tensor, PSF_pred: torch.Tensor, fit_weights: FitWeights):
         diff = PSF_data - PSF_pred
-        residuals = diff * fit_weights.spectral * fit_weights.per_src.view(-1, 1, 1, 1) # apply both spectral and source weights to the residuals
+        # Spectral, source and pixel (AO-region) weights of the residuals
+        weights = fit_weights.spectral * fit_weights.per_src.view(-1, 1, 1, 1)
+        pixel = getattr(fit_weights, 'pixel', None) # absent from a FitWeights class older than the field (autoreload)
+        if pixel is not None:
+            weights = weights * pixel
+        residuals = diff * weights
         MSE_loss = residuals.pow(2).mean() * fit_weights.MSE
         MAE_loss = residuals.abs().mean()  * fit_weights.MAE
 
@@ -1651,7 +1907,7 @@ class MUSEObservation:
         # eps is adaptive to the data peak to keep both arguments strictly positive at all flux levels.
         eps = PSF_data.detach().amax().clamp(min=1e-10) * 1e-5
         log_diff = torch.log(PSF_data.clamp(min=eps)) - torch.log(PSF_pred.clamp(min=eps))
-        log_residuals = log_diff * fit_weights.spectral * fit_weights.per_src.view(-1, 1, 1, 1)
+        log_residuals = log_diff * weights
         log_loss = log_residuals.pow(2).mean() * fit_weights.log
 
         # Since x input in simulate_sparse() updates the values inside the PSF_model (including F_norm), they now can be used directly here
@@ -1759,6 +2015,9 @@ class MUSEObservation:
         calibrator_path=None,
         restore_best=True,
         verbose=True,
+        loss_weights=None,
+        λ_weights=None,
+        AO_weight=1.0,
     ):
         """
         Fine-tune the NFM calibrator NN directly on this science observation.
@@ -1771,7 +2030,8 @@ class MUSEObservation:
 
         Increase ''regularization_looseness'' above 1 to let the NN move farther
         from its initial predictions, or set ''prediction_anchor'' /
-        ''weight_anchor'' directly for finer control.
+        ''weight_anchor'' directly for finer control. ''loss_weights'', ''λ_weights''
+        and ''AO_weight'' weight the loss as in FitPSFModel.
         """
         if self.model_type != 'tiptorch':
             raise ValueError("Calibrator fine-tuning is only available for model_type='TipTorch'.")
@@ -1798,7 +2058,7 @@ class MUSEObservation:
         tel = calibrator.prepare_telemetry(self.reduced_telemetry)
         tuned_mask = self._calibrator_output_mask(calibrator, tuned_params).unsqueeze(0)
         fixed_mask = ~tuned_mask.squeeze(0)
-        fit_weights = self._compute_fitting_weights()
+        fit_weights = self._compute_fitting_weights(loss_weights, λ_weights, AO_weight)
         fit_subset = fit_weights.subset
 
         with torch.no_grad():
@@ -1890,6 +2150,7 @@ class MUSEObservation:
             x_best = torch.where(tuned_mask, x_best, x_ref)
             x_best_dict = self._calibrator_prediction_to_PSF_inputs(calibrator, x_best)
             self.PSF_model.update_manager_params(x_best_dict)
+            self.NGS_jitter = 0.0 # the tuned prediction replaces the corrected one
             
             _ = self.PSF_model()
             self._update_flux_norm()
@@ -1909,6 +2170,9 @@ class MUSEObservation:
             regularization_looseness=regularization_looseness,
             effective_prediction_anchor=effective_prediction_anchor,
             effective_weight_anchor=effective_weight_anchor,
+            loss_weights=self._valid_loss_weights(loss_weights),
+            λ_weights=self._valid_λ_weights(λ_weights),
+            AO_weight=self._valid_AO_weight(AO_weight),
             completed_at=datetime.now().isoformat(timespec='seconds'),
             raw_path=str(self.raw_path),
             cube_path=str(self.cube_path),
@@ -1965,17 +2229,45 @@ class MUSEObservation:
 
 
     # TODO: provide sources selection from outside
-    def FitPSFModel(self, fit=['PSF', 'astrometry', 'photometry'], repeat=2, max_iter=200) -> None:
+    def FitPSFModel(self, fit=['PSF', 'astrometry', 'photometry'], repeat=2, max_iter=200, loss_weights=None, λ_weights=None, AO_weight=1.0) -> None:
         """
         Fits the PSF model to the sources with a weight > 0 in sources_table, starting from the current parameters (the calibrator
         prediction, or an earlier fit). fit: any of 'PSF' (shape), 'astrometry' (sub-pixel shifts), 'photometry' (per-source fluxes).
         The simulated fields and the disentangled spectra are cleared: run SimulateField() again afterwards.
+
+        loss_weights: {term: weight} replacing the default weights of these terms of the loss (the others keep theirs):
+          'MSE'        900     squared residuals: the core and the inner halo;
+          'MAE'        2.6     absolute residuals;
+          'log'        500     squared log-ratio: every pixel by its relative error, the outer halo;
+          'positive'   2.0     penalty on the model above the data, against over-subtraction where sources overlap; where the noise
+                               dominates it holds the model under the data;
+          'unit_flux'  0.2     keeps F close to 1;
+          'LO'         1e-7    L2 of the LO aberrations (1e3 with suppress_LO_flag);
+          'phase_bump' 1.5e-4  positivity of the phase bump (1e3 with suppress_bump_flag).
+        For a model halo under the data a few px from the core, {'positive': 1.0, 'MSE': 1800} (the MSE term lifts the inner halo, the
+        lower penalty keeps the outer one up; a lower 'positive' alone does not). On J0259 (faint_NGS_jitter=False) it lifts the 5-8 px
+        ring of A from 7-8 % to 2-6 % under the data, varying from run to run, the peaks within ~1 %. For the dip in the AO-corrected
+        region, AO_weight and λ_weights below do better and reproducibly.
+
+        λ_weights: the weight of each sparse wavelength (ob.λ_sparse) in the loss: a list, or {nm: weight} for the nearest ones (the others
+        keep 1), e.g. {928: 0}. The reddest sparse bin (921-935 nm) carries a wide halo the model does not have (an instrumental red halo,
+        0.9-1.1 flux units above the sky still at 45-60 px from the sources, absent at 860 nm): it pulls the whole fit.
+        AO_weight: the weight of the AO-corrected region of the fitted sources (0.25 r_c < r < r_c, r_c = λ / (2 DM pitch), 9 px at 485 nm
+        to 17 px at 928 nm) relative to the rest of the field; 1 = uniform. The model halo dips there under the data otherwise.
+        For the dip in the AO-corrected region: AO_weight=4, λ_weights={928: 0}. Over 485-860 nm, model / data in 0.5-1 r_c goes from
+        0.85-0.89 to 0.93 for J0259 A (3 runs each), 0.94 to 0.99 for J0144, 0.88-0.95 to 0.95-1.01 for the J0957 images; the shoulder at
+        1-1.5 r_c from 1.22 to 1.09 (J0259 A) and 1.15 to 1.01 (J0144); the cores within 2 %. AO_weight alone fills the dip but leaves the
+        shoulder; leaving out 928 nm alone flattens the shoulder but not the dip.
+        Recorded in fit_history and in the exported headers (FITLOSS).
         """
         fit = [fit] if isinstance(fit, str) else list(fit)
         unknown = set(fit) - {'PSF', 'astrometry', 'photometry'}
         if unknown:
             raise ValueError(f"Unknown fit component(s) {sorted(unknown)}: use 'PSF', 'astrometry' and/or 'photometry'.")
+        loss_weights = self._valid_loss_weights(loss_weights)
+        AO_weight = self._valid_AO_weight(AO_weight)
         self._ensure_model()
+        λ_weights = self._valid_λ_weights(λ_weights)
         if not (self.sources.table['weight'] > 1e-6).any():
             raise ValueError("No source is used for the fit (all weights are 0): set a weight > 0 in sources_table, e.g. for a point source.")
 
@@ -1983,7 +2275,7 @@ class MUSEObservation:
         x_params = None
 
         optimizables_ = self._select_optimizable_variables(fit)
-        weights_      = self._compute_fitting_weights()
+        weights_      = self._compute_fitting_weights(loss_weights, λ_weights, AO_weight)
         
         fit_subset = weights_.subset  # pre-built once, reused every iteration
         
@@ -2006,7 +2298,8 @@ class MUSEObservation:
 
         # The unit-flux normalization of the disentangling follows the fitted PSF shape (F_norm_λ is left as fitted with)
         self.stamp_fraction_ctrl = self._flux_normalization_terms()['stamp_fraction']
-        self.fit_history.append({'fit': fit, 'repeat': repeat, 'max_iter': max_iter, 'time': datetime.now().isoformat(timespec='seconds')})
+        self.fit_history.append({'fit': fit, 'repeat': repeat, 'max_iter': max_iter, 'loss_weights': loss_weights,
+                                 'λ_weights': λ_weights, 'AO_weight': AO_weight, 'time': datetime.now().isoformat(timespec='seconds')})
         # The simulated fields and disentangled spectra belong to the parameters before the fit
         self._reset_simulation_products()
 
@@ -2016,11 +2309,14 @@ class MUSEObservation:
 
     
 
-    def SimulateField(self, full_spectrum=False, disentangle_spectra=True, N_src_per_batch=None, N_λ_per_batch=None, force_cpu=True) -> torch.Tensor:
+    def SimulateField(self, full_spectrum=False, disentangle_spectra=True, N_src_per_batch=None, N_λ_per_batch=None, force_cpu=True, λ_stride=None) -> torch.Tensor:
         '''
         Simulates all the sources of the field, over the sparse wavelengths or the full spectrum (full_spectrum=True). With
         disentangle_spectra, the source spectra and a constant background per wavelength are solved from the data with the simulated
         PSFs (see GetSpectra). Returns the field without the background, which is kept in background_sparse / background_full.
+
+        λ_stride: for the full spectrum, one slice in λ_stride simulated and the others interpolated (see the λ_stride property;
+        None = self.λ_stride). The disentangling still solves every slice of the cube.
         '''
         self._ensure_model()
 
@@ -2028,7 +2324,8 @@ class MUSEObservation:
         if full_spectrum:
             if N_λ_per_batch is None:
                 N_λ_per_batch = self.λ_batch_size
-            
+            λ_stride = self._resolve_λ_stride(λ_stride)
+
             if disentangle_spectra:
                 # Exposure-quality failures retain the existing soft weight of
                 # 0.5, while the bad voxels found when the cube was loaded and the
@@ -2048,6 +2345,7 @@ class MUSEObservation:
                     verbose = False,
                     pixel_weights = pixel_weights_full,
                     PSF_scale = unit_flux,
+                    λ_stride = λ_stride,
                 )
                 simulated = I_sim_full - bg_full.view(-1, 1, 1)
                 self.background_full   = bg_full
@@ -2061,11 +2359,12 @@ class MUSEObservation:
                 self.sources.spectra_full_true = fluxes_full.T # True astrophysical disentangled spectrum (total flux)
                 # Spectrum which is used for rendering PSFs in the field (raw PSF x flux_normalization x spectrum), used only for technical purposes
                 self.sources.spectra_full = fluxes_full.T * unit_flux / flux_normalization
+                self._λ_stride_spectra = λ_stride
                 
             else:
                 with torch.no_grad():
                     if N_src_per_batch is None:
-                        simulated, _, _ = self.simulate_full(λ_batch_size=N_λ_per_batch)
+                        simulated, _, _ = self.simulate_full(λ_batch_size=N_λ_per_batch, λ_stride=λ_stride)
                     else:
                         source_indices = np.arange(len(self.sources))
                         np.random.shuffle(source_indices)
@@ -2077,7 +2376,7 @@ class MUSEObservation:
 
                         for batch in tqdm(batches):
                             src_subset = self.sources.select(batch)
-                            simulated += self.simulate_full(src_subset=src_subset, λ_batch_size=N_λ_per_batch, force_cpu=force_cpu)[0]
+                            simulated += self.simulate_full(src_subset=src_subset, λ_batch_size=N_λ_per_batch, force_cpu=force_cpu, λ_stride=λ_stride)[0]
 
             self.simulated_full = simulated.cpu() if force_cpu else simulated
             # TODO: what's up with the background subtraction here?
@@ -2132,6 +2431,7 @@ class MUSEObservation:
         λ_batch_size      = None,
         force_cpu         = True,
         verbose           = False,
+        λ_stride          = None,
     ):
         """
         Simulate a single PSF at an arbitrary field position (in the science-cube
@@ -2160,6 +2460,9 @@ class MUSEObservation:
             Multiply the PSF by the chromatic crop factor (F_norm_λ).
         λ_batch_size, force_cpu, verbose :
             Forwarded to the underlying PSF-model machinery.
+        λ_stride : int or None
+            With full_spectrum=True, one slice in λ_stride simulated and the others interpolated
+            (see the λ_stride property). Defaults to self.λ_stride.
 
         Returns
         -------
@@ -2203,6 +2506,7 @@ class MUSEObservation:
                 λ_batch_size  = λ_batch_size if λ_batch_size is not None else self.λ_batch_size,
                 force_cpu     = force_cpu,
                 verbose       = verbose,
+                λ_stride      = self._resolve_λ_stride(λ_stride),
             )
         finally:
             for name, value in shift_backup.items():
@@ -2306,7 +2610,7 @@ class MUSEObservation:
         return table
 
 
-    def _stamp_header(self, origin: tuple, full: bool, ID=None, normalize=None) -> fits.Header:
+    def _stamp_header(self, origin: tuple, full: bool, ID=None, normalize=None, λ_stride=None) -> fits.Header:
         """ Header of a PSF stamp: the WCS of the cube shifted to the stamp (with the spectral axis for the full spectrum) and its metadata. """
         header = fits.Header()
         if self.cube_header is not None:
@@ -2325,6 +2629,8 @@ class MUSEObservation:
         header['STAMPY0'] = (int(origin[1]), 'y of stamp pixel [0,0] in the cube, 0-based')
         header['PSFNORM'] = (str(normalize), 'sum|peak|total: unit per slice; flux: source')
         header['SPECTRAL'] = ('full' if full else 'sparse', 'wavelength sampling')
+        if full and λ_stride is not None:
+            header['LSTRIDE'] = (int(λ_stride), 'PSF slices simulated 1 in LSTRIDE, interpolated')
         if ID is not None:
             header['SRCID']   = (int(ID), 'source ID in sources_table')
             header['SRCNAME'] = (self._label(ID), 'source name, or ID')
@@ -2340,6 +2646,7 @@ class MUSEObservation:
         normalize: str | None = 'sum',
         λ_batch_size   = None,
         verbose: bool  = False,
+        λ_stride       = None,
     ):
         """
         PSFs of the sources (by ID or name) or at arbitrary field positions, from the current PSF model.
@@ -2360,6 +2667,9 @@ class MUSEObservation:
             the stamp holds the fraction of the flux that falls inside it (the PSFs the spectra are disentangled with; on-axis estimate).
             'flux': the source as rendered in the model field, i.e. the 'total' PSF times its spectrum (needs a source; disentangle the
             spectra with SimulateField first for the final products). None: raw model output.
+        λ_stride : int or None
+            For the full spectrum, one slice in λ_stride simulated and the others interpolated (see the λ_stride property). None: the
+            value of the observation, self.λ_stride. Recorded as LSTRIDE in the header.
         """
         if normalize not in ('sum', 'peak', 'total', 'flux', None):
             raise ValueError(f"normalize must be 'sum', 'peak', 'total', 'flux' or None, got '{normalize}'.")
@@ -2371,6 +2681,7 @@ class MUSEObservation:
         λ = np.asarray(self.λ_full if full else self.λ_sparse, dtype=float).ravel()
         N = self.PSF_model.model.N_pix
         λ_batch_size = self.λ_batch_size if λ_batch_size is None else λ_batch_size
+        λ_stride = self._resolve_λ_stride(λ_stride)
 
         def _normalized(PSFs: torch.Tensor) -> torch.Tensor:
             if normalize == 'total':
@@ -2388,14 +2699,15 @@ class MUSEObservation:
             points = np.atleast_2d(np.asarray(at, dtype=float))
             cubes = []
             for x, y in points:
-                _, PSF, _ = self.SimulatePSFAtPosition(x, y, full_spectrum=full, apply_crop_factor=False, λ_batch_size=λ_batch_size, verbose=verbose)
+                _, PSF, _ = self.SimulatePSFAtPosition(x, y, full_spectrum=full, apply_crop_factor=False, λ_batch_size=λ_batch_size,
+                                                       verbose=verbose, λ_stride=λ_stride)
                 origin = (int(round(x)) - N // 2, int(round(y)) - N // 2)
                 cubes.append(PSFCube(
                     data        = _normalized(PSF.detach().cpu().float()).numpy(),
                     wavelengths = λ,
                     origin      = origin,
                     normalize   = normalize,
-                    header      = self._stamp_header(origin, full, normalize=normalize),
+                    header      = self._stamp_header(origin, full, normalize=normalize, λ_stride=λ_stride),
                 ))
             return cubes[0] if np.ndim(at) == 1 else cubes
 
@@ -2405,7 +2717,8 @@ class MUSEObservation:
 
         with torch.no_grad():
             if full:
-                PSFs, _ = self.PSF_model.SimulateSpectralRange(src_ids=positions, λ_batch_size=λ_batch_size, sequential=True, verbose=verbose, force_cpu=True)
+                PSFs, _ = self._simulate_spectral_range(src_ids=positions, λ_batch_size=λ_batch_size, sequential=True, verbose=verbose,
+                                                        force_cpu=True, λ_stride=λ_stride)
             else:
                 PSFs = self.PSF_model(src_ids=positions).detach() # the sparse wavelengths of the fit
 
@@ -2437,41 +2750,109 @@ class MUSEObservation:
                 name        = self.sources_table.at[ID, 'name'],
                 normalize   = normalize,
                 unit        = self.flux_unit if normalize == 'flux' else '',
-                header      = self._stamp_header(origin, full, ID=ID, normalize=normalize),
+                header      = self._stamp_header(origin, full, ID=ID, normalize=normalize, λ_stride=λ_stride),
             )
             if normalize == 'flux':
                 cubes[ID].header['BUNIT'] = self.flux_unit
         return cubes[ids[0]] if self._is_single(src) else cubes
 
 
+    @property
+    def display(self) -> dict:
+        """
+        How the field plots are rendered (DisplayField, DisplaySimulation and its zooms): 'scale' ('log', 'linear' or 'equalize') and, per
+        spectral regime ('sparse', 'full'), the colour settings (saturation, contrast, wb_shift, mg_shift; vmin: the floor of 'log' /
+        'linear'; noise_sigma: 'equalize' spreads the pixels above the sky noise, median + noise_sigma robust sigmas, and leaves the noise
+        black; None equalizes every pixel). The intensity mapping is computed once per regime from the data minus background of the whole valid field and shared
+        by every plot of that regime, so the field plot and the data, model and residual panels have the same colours and brightness
+        ('log': from the floor vmin to 0.85 of the brightest pixel of the field).
+        Edit in place, e.g. ob.display['scale'] = 'equalize' or ob.display['sparse']['saturation'] = 1.5: the mapping follows.
+        ResetDisplay() restores the defaults. Untouched settings follow DISPLAY_DEFAULTS when they change (autoreload). Not saved by
+        SaveState.
+        """
+        current, base = getattr(self, '_display', None), getattr(self, '_display_base', None)
+        # Created lazily; refreshed for an OB whose settings predate the record of their defaults, or whose settings are the untouched
+        # copy of older defaults (both happen in a running kernel when the defaults change under autoreload). Edited settings are kept
+        if current is None or base is None or (current == base and base != DISPLAY_DEFAULTS):
+            self._display, self._display_base = deepcopy(DISPLAY_DEFAULTS), deepcopy(DISPLAY_DEFAULTS)
+        return self._display
+
+
+    def ResetDisplay(self) -> None:
+        """ Restores the default rendering of the field plots (DISPLAY_DEFAULTS, see display), discarding the changes to ob.display. """
+        self._display = self._display_base = None
+        self.__dict__.pop('_display_mappings', None)
+
+
+    def _display_background(self, regime: str) -> torch.Tensor:
+        ''' [N_λ] background subtracted from the data in the field plots, on CPU: the one solved by SimulateField in this regime, else
+            the median of the valid field per slice (so the field plot looks the same before and after SimulateField) '''
+        if self._disentangled[regime]:
+            return (self.background_full if regime == 'full' else self.background_sparse).detach().float().cpu()
+        cache = self.__dict__.setdefault('_display_sky', {})
+        if regime not in cache:
+            cube  = torch.as_tensor(self.cube_full if regime == 'full' else self.cube_sparse)[self.ROI_plot].float().cpu()
+            valid = torch.as_tensor(self.valid_mask)[self.ROI_plot].squeeze().bool().cpu()
+            cache[regime] = torch.nanmedian(cube[:, valid], dim=-1).values
+        return cache[regime]
+
+
+    def _display_kwargs(self, regime: str, cmap=None) -> dict:
+        ''' The DisplaySpectralCube settings of the field plots of a regime (see display): colours, scale and the shared intensity mapping,
+            computed once from the data minus background of the whole valid field '''
+        config = self.display
+        scale, settings = config['scale'], config[regime]
+        if scale not in ('equalize', 'log', 'linear'):
+            raise ValueError(f"display['scale'] must be 'equalize', 'log' or 'linear', got {scale!r}.")
+        colours = {key: settings[key] for key in ('saturation', 'contrast', 'wb_shift', 'mg_shift')}
+        λ = np.linspace(440, 750, self.N_wvl_full if regime == 'full' else self.N_wvl) # false colours
+
+        key = (regime, scale, cmap, tuple(sorted(settings.items())))
+        cache = self.__dict__.setdefault('_display_mappings', {})
+        if key not in cache:
+            cube = torch.as_tensor(self.cube_full if regime == 'full' else self.cube_sparse)[self.ROI_plot].float().cpu()
+            reference = (cube - self._display_background(regime).view(-1, 1, 1)).numpy()
+            if scale != 'equalize': # as DisplaySpectralCube takes it
+                reference = np.abs(reference)
+            del cube
+            if cmap is None: # RGB rendering
+                _, low, high = _cube_to_RGB_array(reference, λ, settings['vmin'], None, scale, **colours,
+                                                  noise_sigma=settings.get('noise_sigma', 3.0))
+            else:            # colormap of the mean over λ
+                image = np.nan_to_num(np.abs(reference.mean(axis=0)))
+                positive = image[image > 0]
+                low, high = (equalization_levels(image, settings.get('noise_sigma', 3.0)), None) if scale == 'equalize' else \
+                            (settings['vmin'], float(np.percentile(positive, 97.5)) if len(positive) else None)
+            cache[key] = (low, high)
+        low, high = cache[key]
+
+        kwargs = dict(wavelengths=λ, cmap=cmap, scale=scale, **colours)
+        if scale == 'equalize':
+            kwargs['levels'] = low
+        else:
+            kwargs['vmin'], kwargs['vmax'] = low, high
+        return kwargs
+
+
     def DisplayField(self, cmap=None):
-        """ Displays the white-light image of the field with the sources of the catalog, labelled by name or ID. """
+        """ Displays the white-light image of the field (data minus background) with the sources of the catalog, labelled by name or
+            ID; rendered as the data panel of DisplaySimulation (see display). """
         if self.sources_table is None:
             raise ValueError("There are no sources: run DetectSources() or AddSources() first.")
-
-        # RGB plotting setting optimal for displaying the sparse data
-        color_kwargs = {
-            'saturation':  2.0,
-            'contrast'  :  1.0,
-            'wb_shift'  : -0.1,
-            'mg_shift'  :  0.075
-        }
 
         src_table = self.sources_table.reset_index()
         if len(src_table) == 0:
             warnings.warn("The sources table is empty: the field is displayed without sources.")
 
+        background = self._display_background('sparse').to(self.cube_sparse.device).view(-1, 1, 1)
         DisplaySpectralCube(
-            self.cube_sparse,
+            self.cube_sparse - background,
             sources      = src_table,
             ROI          = self.ROI_plot,
             show_markers = True,
             show_ids     = True,
-            cmap         = cmap,
-            vmin         = 10,
-            vmax         = src_table['peak_value'].max() * 0.85 if len(src_table) > 0 else None, # None: set from the data
             figsize      = (8, 8),
-            **color_kwargs
+            **self._display_kwargs('sparse', cmap),
         )
 
 
@@ -2743,6 +3124,7 @@ class MUSEObservation:
         n_iter        = 1000,
         verbose       = False,
         PSF_scale     = None,
+        λ_stride      = None,
         **disentangle_kwargs
     ):
         """
@@ -2751,8 +3133,11 @@ class MUSEObservation:
         one DisentangleFlux call per λ-batch over the entire field.
 
         PSFs for each λ-batch are simulated on-the-fly via
-        PSFModelNFM.SimulateSpectralRange so that only one batch of PSFs lives in
-        memory at a time.
+        PSFModelNFM.SimulateSpectralRange(Interpolated) so that only one batch of PSFs
+        lives in memory at a time. With λ_stride > 1, the PSFs of every batch are those
+        of the full-spectrum interpolated simulation: the batch simulates the nodes in it
+        and the nearest node on either side (the ones at the batch boundaries are simulated
+        by both neighbouring batches).
 
         Parameters
         ----------
@@ -2762,6 +3147,7 @@ class MUSEObservation:
         verbose       : bool  - show per-batch progress information
         PSF_scale     : [N_wvl_full] tensor or None - per-wavelength factor applied to the raw PSFs before the solve, e.g. to normalize
                         them to unit total flux (see _unit_flux_factor); the fluxes are then relative to the scaled PSFs
+        λ_stride      : int or None - one PSF slice simulated per λ_stride slices, the others interpolated (None = self.λ_stride)
         **disentangle_kwargs  - forwarded verbatim to DisentangleFlux; a chromatic
             'pixel_weights' map ([N_wvl_full, H, W]) is sliced per λ-batch automatically,
             while a shared [H, W] map (or None) is passed through unchanged to every batch.
@@ -2806,7 +3192,7 @@ class MUSEObservation:
             λ1 = min(λ0 + λ_batch_size, N_wvl_full)
 
             # Simulate raw PSFs for this spectral sub-range on-the-fly
-            PSFs_batch, _ = self.PSF_model.SimulateSpectralRange(
+            PSFs_batch, _ = self._simulate_spectral_range(
                 λ_min        = λ_full[λ0].item(),
                 λ_max        = λ_full[λ1 - 1].item(),
                 src_ids      = None,
@@ -2814,6 +3200,7 @@ class MUSEObservation:
                 sequential   = False,
                 force_cpu    = False,
                 verbose      = False,
+                λ_stride     = λ_stride,
             )
             if PSF_scale is not None:
                 PSFs_batch = PSFs_batch * PSF_scale[λ0:λ1].to(PSFs_batch).view(1, -1, 1, 1)
@@ -3031,7 +3418,8 @@ class MUSEObservation:
         """
         Renders the data, the simulation and the residual side by side, optionally with the radial profiles of the sources. The model
         field carries no background (SimulateField solves it separately), so the background is subtracted from the data in every panel
-        and in the profiles. Simulates the field first if it is not simulated yet.
+        and in the profiles. Simulates the field first if it is not simulated yet. The three panels, the zooms and DisplayField share one
+        rendering and intensity mapping per spectral regime (see display), so their colours and brightness can be compared.
 
         focus_on_src: the ID or name of a source to zoom on; None shows the whole valid field.
         """
@@ -3040,38 +3428,10 @@ class MUSEObservation:
             print(f"No {'full' if full_spectrum else 'sparse'}-spectrum simulation yet, simulating now...")
             self.SimulateField(full_spectrum=full_spectrum)
 
-        # Render the entire MUSE NFM spectrum
-        if full_spectrum:
-            data_  = self.cube_full
-            model_ = self.simulated_full
-            bg_    = self.background_full
-            mask_  = self.valid_mask.cpu()
-
-            λ_ = np.linspace(440, 750, self.N_wvl_full) # false colours: the MUSE range is mapped onto the visible one
-            color_kwargs = {
-                'saturation':  1.25,
-                'contrast'  :  1.25,
-                'wb_shift'  : -0.3,
-                'mg_shift'  :  0.15
-            }
-            label_ = 'full'
-            vmin, vmax = 0.75, None
-
-        else:
-            data_  = self.cube_sparse
-            model_ = self.simulated_sparse
-            bg_    = self.background_sparse
-            mask_  = self.valid_mask
-
-            λ_ = np.linspace(440, 750, self.N_wvl)
-            color_kwargs = {
-                'saturation':  1.25,
-                'contrast'  :  1.25,
-                'wb_shift'  : -0.2,
-                'mg_shift'  :  0.075
-            }
-            label_ = 'sparse'
-            vmin, vmax = 0.1, None
+        regime = 'full' if full_spectrum else 'sparse'
+        data_  = self.cube_full if full_spectrum else self.cube_sparse
+        model_ = self.simulated_full if full_spectrum else self.simulated_sparse
+        mask_  = self.valid_mask
 
         if focus_on_src is not None:
             ID = self._resolve_ids(focus_on_src)[0]
@@ -3080,29 +3440,16 @@ class MUSEObservation:
         else:
             ROI_ = self.ROI_plot
 
+        display_kwargs = self._display_kwargs(regime, cmap) # the mapping of the whole valid field, also for a zoom
+
         # Cropped before anything else: the full cube takes several GB
-        bg_    = bg_.to(data_.device).view(-1, 1, 1)
+        bg_    = self._display_background(regime).to(data_.device).view(-1, 1, 1)
         data_c = data_[ROI_] - bg_
         diff_c = (data_c - model_[ROI_].to(data_.device)) * mask_[ROI_].to(data_.device)
 
         fig, axes = plt.subplots(1, 3, figsize=(18, 6))
-
         for ax, arr, title in zip(axes, [data_c, model_[ROI_], diff_c], ['Data − background', 'Model', 'Residual']):
-            _, vmin_, vmax_ = DisplaySpectralCube(
-                arr,
-                wavelengths = λ_,
-                cmap = cmap,
-                vmin = vmin,
-                vmax = vmax,
-                scale = 'log',
-                title = title,
-                show = False,
-                ax = ax,
-                **color_kwargs,
-            )
-            # Make sure that next plots will re-use the same vmin/vmax for consistent color scaling
-            if vmin is None: vmin = vmin_
-            if vmax is None: vmax = vmax_
+            DisplaySpectralCube(arr, title=title, show=False, ax=ax, **display_kwargs)
 
         plt.tight_layout()
         plt.show()
@@ -3110,7 +3457,7 @@ class MUSEObservation:
 
         if plot_profiles:
             m_ = self.mask_full if full_spectrum else 1.0
-            PlotSourcesProfiles((data_ - bg_) * m_, model_.to(data_.device) * m_, self.sources.table, radius=16, title=f'Source radial profiles ({label_})')
+            PlotSourcesProfiles((data_ - bg_) * m_, model_.to(data_.device) * m_, self.sources.table, radius=16, title=f'Source radial profiles ({regime})')
 
 
     @staticmethod
@@ -3170,6 +3517,8 @@ class MUSEObservation:
             'suppress_LO_flag':   self.suppress_LO_flag,
             'is_disentangled':    self.is_disentangled,
             'disentangled':       dict(self._disentangled),
+            'λ_stride_spectra':   self._λ_stride_spectra,
+            'NGS_jitter':         float(self.NGS_jitter),
             'next_source_id':     self._next_source_id,
             'model_sources':      deepcopy(self._model_sources),
             'fit_history':        deepcopy(self.fit_history),
@@ -3280,6 +3629,10 @@ class MUSEObservation:
         if self.fit_history is None: # older states do not say whether the model was fitted
             self.fit_history = [{'fit': ['unknown (older state)'], 'repeat': None, 'max_iter': None, 'time': None}] if self.PSF_model is not None else []
         self._disentangled = dict(state.get('disentangled', {'sparse': state.get('is_disentangled', False), 'full': state.get('is_disentangled', False)}))
+        # Provenance of the full spectra; older states were all disentangled with every slice simulated. The λ_stride setting itself
+        # is not part of the state: it stays the one of this OB
+        self._λ_stride_spectra = state.get('λ_stride_spectra', 1 if self.sources.spectra_full_true is not None else None)
+        self.NGS_jitter = state.get('NGS_jitter', 0.0) # the PSF model of the state already includes it
         self.simulated_sparse, self.simulated_full = None, None
 
         self.stamp_fraction_ctrl = self._tree_to(state.get('stamp_fraction_ctrl'), device)
@@ -3292,6 +3645,20 @@ class MUSEObservation:
                           "run SimulateField() again to disentangle them with the current convention.")
 
         return self
+
+
+    def _last_fit_loss_weights(self) -> str:
+        ''' The weighting of the last FitPSFModel when not the default, as 'positive=0.5,MSE=2700,AO_weight=4,lambda_weights=1/1/1/1/1/1/0';
+            empty for the defaults or without a fit '''
+        if not self.fit_history:
+            return ''
+        entry = self.fit_history[-1]
+        parts = [f'{term}={weight:g}' for term, weight in (entry.get('loss_weights') or {}).items()]
+        if entry.get('AO_weight', 1.0) != 1.0:
+            parts.append(f"AO_weight={entry['AO_weight']:g}")
+        if entry.get('λ_weights') is not None:
+            parts.append('lambda_weights=' + '/'.join(f'{w:g}' for w in entry['λ_weights'])) # ASCII: it goes into FITS headers
+        return ','.join(parts)
 
 
     def _provenance_header(self) -> fits.Header:
@@ -3315,6 +3682,12 @@ class MUSEObservation:
         header['CALIB']    = self._calibrator_path.name if self._calibrator_path is not None else '' # calibrator bundle
         fitted = sorted({part for entry in self.fit_history for part in entry['fit']})
         header['FITTED']   = (','.join(fitted) if fitted else 'none', 'none: calibrator prediction')
+        loss_weights = self._last_fit_loss_weights()
+        if loss_weights:
+            header['FITLOSS'] = (loss_weights, 'loss weights changed in the last fit')
+        if self.NGS_mag is not None:
+            header['NGSMAG'] = (round(self.NGS_mag, 2), 'NGS J magnitude from the IRLOS flux')
+        header['NGSJIT'] = (round(float(self.NGS_jitter), 2), '[mas] faint-NGS jitter added to the prediction')
         header['NSOURCES'] = (self.N_src, 'number of sources')
         return header
 
@@ -3353,6 +3726,7 @@ class MUSEObservation:
         prefix: str | None = None,
         overwrite: bool = True,
         λ_batch_size   = None,
+        λ_stride       = None,
     ) -> dict:
         """
         Writes the products of the observation to FITS files in 'folder' and returns their paths:
@@ -3365,6 +3739,9 @@ class MUSEObservation:
 
         prefix defaults to the name of the reduced cube. Run SimulateField() with the same 'spectral' first, so that the spectra are
         disentangled: otherwise the approximate PSF-core estimates are written, with a warning.
+
+        λ_stride: how the full-spectrum PSFs are rendered (see the λ_stride property; None = self.λ_stride). The headers record it as
+        LSTRIDE: in the PSF extensions for the PSFs, in SPECTRA for the PSFs the spectra were disentangled with.
         """
         full   = self._is_full(spectral)
         folder = Path(folder)
@@ -3383,6 +3760,8 @@ class MUSEObservation:
             spectra_hdu = fits.BinTableHDU.from_columns(columns, name='SPECTRA')
             spectra_hdu.header['DISENT']   = (bool(table.attrs['disentangled']), 'disentangled with the current model')
             spectra_hdu.header['SPECTRAL'] = (regime, 'wavelength sampling')
+            if full and self.sources.spectra_full_true is not None and self._λ_stride_spectra is not None:
+                spectra_hdu.header['LSTRIDE'] = (int(self._λ_stride_spectra), 'disentangled with PSFs of this LSTRIDE')
 
             path = folder / f'{prefix}_spectra.fits'
             fits.HDUList([fits.PrimaryHDU(header=primary), self._catalog_hdu(), spectra_hdu]).writeto(path, overwrite=overwrite)
@@ -3402,7 +3781,7 @@ class MUSEObservation:
             ids = self.sources_table.index.tolist()
             chunk = 8
             for start in tqdm(range(0, len(ids), chunk), desc='Exporting PSFs', disable=len(ids) <= chunk):
-                cubes = self.GetPSFs(ids[start:start + chunk], spectral=spectral, normalize=normalize, λ_batch_size=λ_batch_size)
+                cubes = self.GetPSFs(ids[start:start + chunk], spectral=spectral, normalize=normalize, λ_batch_size=λ_batch_size, λ_stride=λ_stride)
                 for ID, cube in cubes.items():
                     hdu = cube.to_hdu()
                     hdu.header['EXTNAME'] = f'PSF_{ID}'
@@ -3486,17 +3865,26 @@ class MUSEObservation:
             if self.fit_history:
                 parts = sorted({part for entry in self.fit_history for part in entry['fit']})
                 state = f"fitted ({', '.join(parts)}; {len(self.fit_history)} run{'s' if len(self.fit_history) > 1 else ''})"
+                loss_weights = self._last_fit_loss_weights()
+                if loss_weights:
+                    state += f", loss weights {loss_weights}"
             else:
                 state = "calibrator prediction, not fitted"
             lines.append(f"  PSF model   {self.model_type}{calibrator}: {state}")
+            if self.NGS_jitter > 0:
+                lines.append(f"              NGS J = {self.NGS_mag:.1f}, fainter than the calibrator's training stars: +{self.NGS_jitter:.0f} mas "
+                             f"jitter added to the prediction")
             if table is not None and len(table) and not self._same_geometry(self._model_sources, self._source_geometry(table.reset_index())):
                 lines.append("              the sources changed: the model is rebuilt on next use, keeping the fitted PSF")
 
         def regime_state(simulated, regime):
             if self._disentangled[regime]:
-                return 'disentangled'
+                stride = self._λ_stride_spectra if regime == 'full' else None
+                return 'disentangled' + (f' (PSFs: 1 slice in {stride} simulated)' if stride is not None and stride > 1 else '')
             return 'simulated' if simulated is not None else 'not simulated'
         lines.append(f"  Simulation  sparse: {regime_state(self.simulated_sparse, 'sparse')}, full: {regime_state(self.simulated_full, 'full')}")
+        if self.λ_stride > 1:
+            lines.append(f"              full-spectrum PSFs: 1 slice in {self.λ_stride} simulated, the others interpolated (λ_stride)")
         return '\n'.join(lines)
 
 

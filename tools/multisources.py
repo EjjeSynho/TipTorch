@@ -17,7 +17,7 @@ from copy import deepcopy
 import matplotlib.patches as mpatches
 import matplotlib.colors as mcolors
 
-from tools.plotting import plot_radial_PSF_profiles, _cube_to_RGB_array
+from tools.plotting import plot_radial_PSF_profiles, _cube_to_RGB_array, equalization_levels, equalize
 
 """
 This module is used to manage the multi-source simulations. It contains functions to 
@@ -398,6 +398,8 @@ def DisplaySpectralCube(
     contrast   = 1.0,
     wb_shift   = 0.0,
     mg_shift   = 0.0,
+    levels     = None,
+    noise_sigma = 3.0,
     marker_shape = 'circle',
     marker_color = 'gold',
     marker_size = None,
@@ -430,8 +432,12 @@ def DisplaySpectralCube(
     norm : matplotlib Normalize or None
         Pre-built norm for cmap display; overrides scale/vmin/vmax when set.
     vmin, vmax : float or None  - cmap clipping bounds (ignored when norm is set)
-    scale : {'log', 'linear'}
-        Intensity scale for both cmap mode (auto-norm) and RGB mode. Default 'log'.
+    scale : {'log', 'linear', 'equalize'}
+        Intensity scale for both cmap mode (auto-norm) and RGB mode. Default 'log'. 'equalize' equalizes the histogram of the brightness
+        (the colours of the RGB mode are kept); vmin / vmax are not used then.
+    levels : the equalization levels for scale='equalize' (returned by a previous call, e.g. on the data, to show the model and the
+        residual on the same mapping); None computes them from this cube, equalizing the pixels above its noise floor of noise_sigma
+        robust sigmas (None: all pixels; see tools.plotting.equalization_levels).
     saturation, contrast, wb_shift, mg_shift : float  - RGB colour adjustments
     marker_shape : {'circle', 'box'}
     marker_color : str          - any Matplotlib colour spec, default 'gold'
@@ -443,6 +449,7 @@ def DisplaySpectralCube(
     Returns
     -------
     ax : matplotlib.axes.Axes
+    v_lo, v_hi : the intensity bounds used; for scale='equalize', the equalization levels and None
     """
     # ── Local helpers (closures over DisplayField parameters) ─────────────────
     def _roi_offsets(roi_):
@@ -507,9 +514,14 @@ def DisplaySpectralCube(
 
     # ── Prepare array ──────────────────────────────────────────────────────────
     arr = cube.detach().cpu().numpy() if isinstance(cube, torch.Tensor) else np.asarray(cube)
-    arr = np.abs(arr)
+    # 'log' / 'linear' show the sum over λ of |values|. 'equalize' takes the absolute value after the sum (of the colour channels or of
+    # the mean), so that the noise averages down over the slices instead of piling up as |noise| above its noise floor
+    if scale != 'equalize':
+        arr = np.abs(arr)
     if ROI is not None:
         arr = arr[ROI]
+
+    v_lo, v_hi = vmin, vmax # returned as they are when a norm is given
 
     # ── Figure / axes ──────────────────────────────────────────────────────────
     own_figure = ax is None
@@ -531,16 +543,25 @@ def DisplaySpectralCube(
             saturation,
             contrast,
             wb_shift,
-            mg_shift
+            mg_shift,
+            levels = levels,
+            noise_sigma = noise_sigma,
         )
         ax.imshow(display_img, origin='lower')
     
     # ============ If colormap rendering: collapse λ and display =============
     else:
         # cmap mode: collapse λ and display with chosen colormap
-        img_2d = arr.mean(axis=0) if arr.ndim == 3 else arr
+        img_2d = np.abs(arr.mean(axis=0) if arr.ndim == 3 else arr)
         img_2d = np.nan_to_num(img_2d)
-        
+
+        if norm is None and scale == 'equalize':
+            v_lo = levels if levels is not None else equalization_levels(img_2d, noise_sigma)
+            v_hi = None
+            img_2d = equalize(img_2d, v_lo)
+            from matplotlib.colors import Normalize
+            norm = Normalize(vmin=0.0, vmax=1.0)
+
         if norm is None:
             pos  = img_2d[img_2d > 0]
             v_lo = float(vmin if vmin is not None else (max(10.0, pos.min())     if len(pos) else 10.0))

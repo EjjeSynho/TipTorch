@@ -63,7 +63,7 @@
   },
   "trainer": {
     "lr": 0.01,
-    "lambda_step": 1,
+    "lambda_step": 3,
     "random_state": 43,
     "num_epochs": 500,
     "patience": 20,

@@ -26,7 +26,7 @@ RAW_FOLDER   = data_folder / "raw_data"
 CUBES_FOLDER = data_folder / "reduced_cubes"
 CACHE_FOLDER = data_folder / "cached_cubes"
 
-default_device = torch.device("cuda:1")
+default_device = torch.device("cuda:0")
 
 #%%
 files_matches, _ = MatchRawWithCubes(RAW_FOLDER, CUBES_FOLDER, verbose=False)

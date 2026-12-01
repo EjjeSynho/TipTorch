@@ -229,6 +229,42 @@ def render_spectral_PSF(spectral_cube, λs):
         plt.title(f'λ = {λs[id]:.2f} nm')
 
 
+def equalization_levels(values, noise_sigma: float | None = 3.0, n_levels: int = 1024) -> np.ndarray:
+    '''
+    The histogram-equalization mapping of an image: [2, K] array of intensities (row 0, strictly increasing) and the fraction of the
+    pixels below each (row 1), from the finite values. Apply it with equalize(values, levels).
+
+    noise_sigma: only the pixels above the noise floor, median + noise_sigma robust sigmas (MAD) of the values, are equalized and the
+    floor maps to 0, so that the sky noise, most of a field, stays dark instead of taking most of the range; None equalizes all pixels.
+    '''
+    values = np.asarray(values, dtype=np.float64)
+    values = values[np.isfinite(values)]
+    if values.size == 0:
+        return np.array([[0.0, 1.0], [0.0, 1.0]])
+    floor = None
+    if noise_sigma is not None:
+        median = np.median(values)
+        floor  = median + noise_sigma * 1.4826 * np.median(np.abs(values - median))
+        if (values > floor).sum() >= 2:
+            values = values[values > floor]
+        else:
+            floor = None
+    fractions = np.linspace(0.0, 1.0, n_levels)
+    levels = np.quantile(values, fractions)
+    levels, first = np.unique(levels, return_index=True) # ties (e.g. many zeros) would make the mapping ambiguous
+    if levels.size == 1:
+        return np.array([[levels[0], levels[0] + 1.0], [0.0, 1.0]])
+    levels, fractions = levels, fractions[first]
+    if floor is not None: # the floor maps to 0, the faintest pixel above it to just above 0
+        levels, fractions = np.concatenate([[floor], levels]), np.concatenate([[0.0], np.maximum(fractions, 1.0 / n_levels)])
+    return np.stack([levels, fractions])
+
+
+def equalize(values, levels) -> np.ndarray:
+    ''' values mapped to [0, 1] through the histogram-equalization levels of equalization_levels() (of this or another image) '''
+    return np.interp(np.nan_to_num(np.asarray(values, dtype=np.float64)), levels[0], levels[1], left=0.0, right=1.0)
+
+
 def _cube_to_RGB_array(
     image,
     wavelengths = None,
@@ -239,15 +275,21 @@ def _cube_to_RGB_array(
     contrast   = 1.0,
     wb_shift   = 0.0,
     mg_shift   = 0.0,
+    levels     = None,
+    noise_sigma = 3.0,
 ):
     """
     Convert a (N_λ, H, W) spectral cube to a normalised (H, W, 3) RGB array.
 
+    scale: 'log', 'linear' (between min_val and max_val) or 'equalize': the brightness (mean of the channels) is histogram-equalized and
+    the colour of each pixel kept. levels: the equalization levels to apply (equalization_levels() of a reference image, e.g. the data
+    when the model is shown next to it); None computes them from this image, above its noise floor (noise_sigma, see equalization_levels).
+
     Returns
     -------
     norm_image : ndarray (H, W, 3) - clipped and normalised to [0, 1] for imshow
-    v_lo       : float             - effective lower clip value used
-    v_hi       : float             - effective upper clip value used
+    v_lo       : float             - effective lower clip value used; for scale='equalize', the equalization levels used
+    v_hi       : float             - effective upper clip value used; None for scale='equalize'
     """
     image_t = image if torch.is_tensor(image) else torch.as_tensor(image)
     if image_t.ndim != 3:
@@ -284,6 +326,18 @@ def _cube_to_RGB_array(
             dtype=np.float32
         )
         image_RGB = image_RGB * wb_gains
+
+    if scale == 'equalize':
+        brightness = image_RGB.mean(axis=-1)
+        if levels is None:
+            levels = equalization_levels(brightness, noise_sigma)
+        value  = equalize(brightness, levels)                             # [H, W] in [0, 1]
+        chroma = image_RGB / np.maximum(brightness, 1e-12)[..., None]     # the colour, mean 1 over the channels
+        if saturation != 1.0:
+            chroma = np.maximum(1.0 + saturation * (chroma - 1.0), 0.0)
+        if contrast != 1.0:
+            value = np.clip(0.5 + (value - 0.5) * contrast, 0.0, 1.0)
+        return np.clip(value[..., None] * chroma, 0.0, 1.0), levels, None
 
     if max_val is None:  max_val = image_RGB.mean(axis=-1).max() * 0.85
     if min_val is None:  min_val = 1.0

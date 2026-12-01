@@ -987,6 +987,21 @@ class PSFModelNFM:
         return nodes if nodes.numel() >= 2 else torch.tensor([0, N_slices - 1])
 
 
+    def _range_interpolation_nodes(self, global_indices: torch.Tensor, λ_stride: int) -> torch.Tensor:
+        '''
+        The nodes (indices in λ_full) that interpolate the consecutive slices global_indices of λ_full: the nodes of the whole spectrum
+        (_interpolation_nodes) inside the range, plus the nearest one on either side of it. A sub-range thus gets the slices of the whole
+        spectrum, whatever its bounds (e.g. the wavelength batches of a disentangling); only the slices beyond the first and the last node
+        of the whole spectrum are extrapolated. At least two nodes.
+        '''
+        comb = self._interpolation_nodes(len(self.λ_full), λ_stride).to(global_indices.device)
+        lo = int((comb <= global_indices[0]).sum()) - 1 # the last node at or before the start of the range
+        hi = int((comb < global_indices[-1]).sum())     # the first node at or after its end
+        lo = min(max(lo, 0), comb.numel() - 2)
+        hi = min(max(hi, lo + 1), comb.numel() - 1)
+        return comb[lo:hi + 1]
+
+
     @torch.no_grad()
     def SimulateSpectralRangeInterpolated(
         self,
@@ -1001,12 +1016,16 @@ class PSFModelNFM:
         interpolation = 'linear',
     ) -> tuple[torch.Tensor, torch.Tensor]:
         '''
-        Approximation of SimulateSpectralRange: only every λ_stride-th slice of the range is simulated (the nodes, see _interpolation_nodes),
-        the PSFs of the slices in between are interpolated along the wavelength. Over the 3681 slices of the full MUSE NFM spectrum,
-        λ_stride = 3**N simulates 1227 (N = 1) or 409 (N = 2) slices. The output is laid out as the one of SimulateSpectralRange, with all
-        the slices of the range. The node slices are exact (TipTorch simulates every wavelength on the grid of the whole spectrum, whatever
-        the batch); the slices beyond the first and the last node are extrapolated, (λ_stride - 1) / 2 of them at either end for an odd
-        stride that divides the range.
+        Approximation of SimulateSpectralRange: only every λ_stride-th slice of the spectrum is simulated (the nodes, see
+        _interpolation_nodes), the PSFs of the slices in between are interpolated along the wavelength. Over the 3681 slices of the full
+        MUSE NFM spectrum, λ_stride = 3**N simulates 1227 (N = 1) or 409 (N = 2) slices. The output is laid out as the one of
+        SimulateSpectralRange, with all the slices of the range. The node slices are exact (TipTorch simulates every wavelength on the grid
+        of the whole spectrum, whatever the batch); the slices beyond the first and the last node of the spectrum are extrapolated,
+        (λ_stride - 1) / 2 of them at either end for an odd stride that divides the spectrum.
+
+        The nodes are those of the whole spectrum whatever [λ_min, λ_max] (_range_interpolation_nodes): a sub-range is the corresponding
+        part of the full-spectrum result, up to the batching floor of the simulation (~1e-7). A range with no more slices than nodes is
+        simulated exactly.
 
         The interpolation runs on self.device batch by batch, as the nodes are simulated: no cube of nodes is kept, only the output is moved
         to the CPU (force_cpu), as in SimulateSpectralRange.
@@ -1033,12 +1052,15 @@ class PSFModelNFM:
             raise ValueError(f"λ_stride must be a positive integer, got {λ_stride}.")
 
         λ_range, global_indices = self._spectral_range_indices(λ_min, λ_max)
-        N_λ_range = len(λ_range)
-        nodes     = self._interpolation_nodes(N_λ_range, int(λ_stride)) # positions of the nodes in λ_range
-        N_nodes   = nodes.numel()
+        N_λ_range    = len(λ_range)
+        nodes_global = self._range_interpolation_nodes(global_indices, int(λ_stride)) if λ_stride > 1 else global_indices
+        N_nodes      = nodes_global.numel()
 
-        if N_nodes == N_λ_range: # nothing to interpolate
+        if N_nodes >= N_λ_range: # nothing to gain: every slice is simulated
             return self.SimulateSpectralRange(λ_min, λ_max, src_ids, λ_batch_size, sequential, verbose, force_cpu)
+
+        # Positions of the nodes relative to the range: the outer two may lie outside of it (negative, or beyond its last slice)
+        nodes = (nodes_global - global_indices[0]).cpu()
 
         # Interval (nodes[k], nodes[k+1]] of every slice of the range, k clamped to the first / last interval for the slices outside of
         # the nodes (their weight leaves [0, 1]: linear extrapolation). The MUSE NFM grid is uniform, so the slice positions are the
@@ -1063,16 +1085,18 @@ class PSFModelNFM:
             if first == 0:
                 PSFs_nodes, k_0, t_0 = PSFs, 0, 0
             else:
-                PSFs_nodes, k_0, t_0 = torch.cat([last_node[src_sl], PSFs], dim=1), first - 1, nodes_list[first - 1] + 1
-            t_1 = nodes_list[stop - 1] + 1 if stop < N_nodes else N_λ_range
+                PSFs_nodes, k_0, t_0 = torch.cat([last_node[src_sl], PSFs], dim=1), first - 1, max(nodes_list[first - 1] + 1, 0)
+            t_1 = min(nodes_list[stop - 1] + 1, N_λ_range) if stop < N_nodes else N_λ_range
             last_node[src_sl] = PSFs[:, -1:]
+            if t_1 <= t_0:
+                return
 
             k_local = k[t_0:t_1] - k_0
             PSFs_interp = torch.lerp(PSFs_nodes[:, k_local], PSFs_nodes[:, k_local + 1], w[:, t_0:t_1])
             PSFs_out[src_sl, t_0:t_1] = PSFs_interp.cpu() if force_cpu else PSFs_interp
 
         # At least two nodes in the first batch, to extrapolate the slices before the first node
-        self._simulate_slices(global_indices[nodes.to(global_indices.device)], src_ids_list, max(int(λ_batch_size), 2), sequential, verbose, store)
+        self._simulate_slices(nodes_global, src_ids_list, max(int(λ_batch_size), 2), sequential, verbose, store)
 
         return PSFs_out, λ_range   # [N_src_sim, N_λ_range, N_pix, N_pix], [N_λ_range]
 
@@ -1088,6 +1112,7 @@ class PSFModelNFM:
         λ_batch_size  = 100,
         force_cpu     = True,
         verbose       = False,
+        λ_stride      = 1,
     ) -> torch.Tensor:
         '''
         Render a single raw PSF at an arbitrary angular field position, independent
@@ -1111,6 +1136,9 @@ class PSFModelNFM:
             wavelength grid.
         λ_batch_size, force_cpu, verbose :
             Forwarded to SimulateSpectralRange when full_spectrum=True.
+        λ_stride : int
+            With full_spectrum=True: one simulated slice per λ_stride slices, the others interpolated
+            (SimulateSpectralRangeInterpolated); 1 simulates every slice.
 
         Returns
         -------
@@ -1137,8 +1165,9 @@ class PSFModelNFM:
 
         try:
             if full_spectrum:
-                PSFs, _ = self.SimulateSpectralRange(
+                PSFs, _ = self.SimulateSpectralRangeInterpolated(
                     src_ids      = 0,
+                    λ_stride     = λ_stride,
                     λ_batch_size = λ_batch_size,
                     sequential   = True,
                     verbose      = verbose,

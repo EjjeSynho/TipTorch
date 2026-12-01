@@ -7,6 +7,9 @@ along the wavelength in between. Checked:
   - λ_stride = 1 is the exact simulation (identical tensors); the output has the layout and the wavelengths of the exact one;
   - the node slices are the simulated ones (identical to a node-only simulation with the same batches);
   - a spectral sub-range and the batched-sources path (sequential=False, output on the GPU) work;
+  - the nodes are those of the whole spectrum: a sub-range (bounds off the nodes, the extrapolated ends, the 100-slice batches of a
+    disentangling) is the corresponding part of the full-spectrum cube, up to the batching floor; a range with no more slices than
+    nodes is simulated exactly;
   - the exact cube is a valid reference: smooth along λ (no second difference above DEFECT x its median) and independent of the
     wavelength batching (batches of 37 vs 100 slices). Before the TipTorch sampling fix (tests/test_TipTorch_sampling.py) it had ~1.5 %
     steps wherever the legacy crop size changed, ~5 % steps from the float32 refractive index, and up to 6 % differences between
@@ -216,6 +219,36 @@ def main():
     check('spectral sub-range: wavelengths and layout of the exact one, close to it',
           torch.equal(λ_sub_exact, λ_sub_interp) and PSFs_sub_exact.shape == PSFs_sub_interp.shape and sub_err < np.median(change),
           f'{len(λ_sub_exact)} slices, max relative L2 error {sub_err:.1e}')
+
+    # A sub-range is the corresponding part of the full-spectrum cube: its nodes are those of the whole spectrum whatever its bounds
+    # (bounds off the nodes, ranges within the extrapolated ends, between two nodes), and so are the batches of a disentangling
+    for stride in (3, 9):
+        PSFs_whole, _ = model.SimulateSpectralRangeInterpolated(λ_stride=stride, λ_batch_size=args.batch)
+        comb = model._interpolation_nodes(N_λ, stride).tolist()
+        i_lo = int((λ_exact < λ_lo).sum())
+        ranges = {'600-612 nm': (i_lo, i_lo + len(λ_sub_exact) - 1), 'first 3 slices': (0, 2), 'last 3 slices': (N_λ - 3, N_λ - 1),
+                  'bounds next to nodes': (comb[5] + 1, comb[7] - 1), 'between two nodes': (comb[5] + 1, comb[6] - 1)}
+        errors = {}
+        for label, (a, b) in ranges.items():
+            PSFs_part, λ_part = model.SimulateSpectralRangeInterpolated(λ_exact[a].item(), λ_exact[b].item(), λ_stride=stride, λ_batch_size=args.batch)
+            assert torch.equal(λ_part, λ_exact[a:b + 1]), label
+            # A range with no more slices than nodes is simulated exactly (2 slices between two nodes for the stride 3)
+            N_nodes = model._range_interpolation_nodes(torch.arange(a, b + 1), stride).numel()
+            reference = exact if N_nodes >= b + 1 - a else PSFs_whole[0]
+            errors[label] = rel_L2(PSFs_part[0], reference[a:b + 1]).max()
+        batched = torch.cat([model.SimulateSpectralRangeInterpolated(λ_exact[a].item(), λ_exact[min(a + 100, N_λ) - 1].item(), λ_stride=stride,
+                                                                     λ_batch_size=100, sequential=False)[0] for a in range(0, N_λ, 100)], dim=1)
+        errors['batches of 100 slices'] = rel_L2(batched[0], PSFs_whole[0]).max()
+        worst = max(errors, key=errors.get)
+        # Range-relative nodes would differ by the interpolation error itself (up to 1.4e-5 for 9): the bound is 5x the batching floor
+        check(f'λ_stride = {stride}: sub-ranges and wavelength batches are the slices of the full-spectrum cube', errors[worst] < 5 * max(floor_max, 1e-7),
+              f'max relative L2 {errors[worst]:.1e} ({worst})')
+        # A range with no more slices than nodes is simulated exactly
+        a = comb[5] + 1
+        PSFs_one, _ = model.SimulateSpectralRangeInterpolated(λ_exact[a].item(), λ_exact[a].item(), λ_stride=stride, λ_batch_size=args.batch)
+        one_err = rel_L2(PSFs_one[0], exact[a:a + 1]).max()
+        check(f'λ_stride = {stride}: a single slice off the nodes is simulated exactly', one_err < 5 * max(floor_max, 1e-7), f'relative L2 {one_err:.1e}')
+        del PSFs_whole, batched
 
     PSFs_seq, _ = model.SimulateSpectralRangeInterpolated(λ_stride=9, λ_batch_size=args.batch, sequential=True,  force_cpu=False)
     PSFs_par, _ = model.SimulateSpectralRangeInterpolated(λ_stride=9, λ_batch_size=args.batch, sequential=False, force_cpu=False)
