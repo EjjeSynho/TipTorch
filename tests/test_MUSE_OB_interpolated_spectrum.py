@@ -101,7 +101,7 @@ def main():
     ob.λ_stride = 9
     shown = '1 slice in 9 simulated' in repr(ob)
     ob.λ_stride = 1
-    check('repr shows a λ_stride > 1, and only then', shown and 'interpolated (λ_stride)' not in repr(ob))
+    check('repr shows a λ_stride > 1, and only then', shown and 'λ_stride:' not in repr(ob))
 
     # ── Exact reference ───────────────────────────────────────────────────────────────────────────────────────────────────────
     t_exact, _ = timed(lambda: ob.SimulateField(full_spectrum=True), device)

@@ -400,6 +400,7 @@ def DisplaySpectralCube(
     mg_shift   = 0.0,
     levels     = None,
     noise_sigma = 3.0,
+    abs_per_slice = None,
     marker_shape = 'circle',
     marker_color = 'gold',
     marker_size = None,
@@ -438,6 +439,9 @@ def DisplaySpectralCube(
     levels : the equalization levels for scale='equalize' (returned by a previous call, e.g. on the data, to show the model and the
         residual on the same mapping); None computes them from this cube, equalizing the pixels above its noise floor of noise_sigma
         robust sigmas (None: all pixels; see tools.plotting.equalization_levels).
+    abs_per_slice : bool or None
+        True shows the sum over λ of |values|, False |sum over λ| (a source fainter than the noise of one slice, e.g. in a full-spectrum
+        residual, stays visible: the noise averages down instead of piling up as |noise|). None: True, except for scale='equalize'.
     saturation, contrast, wb_shift, mg_shift : float  - RGB colour adjustments
     marker_shape : {'circle', 'box'}
     marker_color : str          - any Matplotlib colour spec, default 'gold'
@@ -514,9 +518,11 @@ def DisplaySpectralCube(
 
     # ── Prepare array ──────────────────────────────────────────────────────────
     arr = cube.detach().cpu().numpy() if isinstance(cube, torch.Tensor) else np.asarray(cube)
-    # 'log' / 'linear' show the sum over λ of |values|. 'equalize' takes the absolute value after the sum (of the colour channels or of
-    # the mean), so that the noise averages down over the slices instead of piling up as |noise| above its noise floor
-    if scale != 'equalize':
+    # abs_per_slice: the sum over λ of |values| (the default of 'log' / 'linear'), or the absolute value after the sum (of the colour
+    # channels or of the mean), so that the noise averages down over the slices instead of piling up as |noise|
+    if abs_per_slice is None:
+        abs_per_slice = scale != 'equalize'
+    if abs_per_slice:
         arr = np.abs(arr)
     if ROI is not None:
         arr = arr[ROI]

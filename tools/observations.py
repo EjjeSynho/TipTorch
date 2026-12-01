@@ -21,6 +21,7 @@ from pathlib import Path
 from datetime import datetime
 from dataclasses import dataclass, replace
 from matplotlib.colors import LogNorm
+from matplotlib.lines import Line2D
 from astropy.io import fits
 from astropy.wcs import WCS, FITSFixedWarning
 
@@ -79,11 +80,14 @@ FAINT_NGS_JITTER_REF = 8.0                    # [mas]
 
 # Rendering of the field plots (MUSEObservation.display): the scale, and per spectral regime the colour settings of DisplaySpectralCube.
 # vmin is the floor of the 'log' / 'linear' scales; noise_sigma the noise floor of 'equalize' (see tools.plotting.equalization_levels).
+# abs_per_slice: |values| summed over λ (the sparse look), or |sum over λ| for the full spectrum, where |noise| summed over 3681 slices
+# would bury anything fainter than the noise of one slice (e.g. a lens galaxy in the residual).
 # The MUSE range is mapped onto the visible one (false colours).
 DISPLAY_DEFAULTS = {
     'scale':  'log', # 'log', 'linear' or 'equalize' (histogram equalization of the brightness above the sky noise)
-    'sparse': {'saturation': 1.25, 'contrast': 1.25, 'wb_shift': -0.2, 'mg_shift': 0.075, 'vmin': 0.1,  'noise_sigma': 3.0},
-    'full':   {'saturation': 1.25, 'contrast': 1.25, 'wb_shift': -0.3, 'mg_shift': 0.15,  'vmin': 0.75, 'noise_sigma': 3.0},
+    'zoom_pad': 8,   # [px] zoom_in: the margin around the sources is half a PSF stamp (PSF_size / 2) plus this
+    'sparse': {'saturation': 1.25, 'contrast': 1.25, 'wb_shift': -0.2, 'mg_shift': 0.075, 'vmin': 0.1, 'noise_sigma': 3.0, 'abs_per_slice': True},
+    'full':   {'saturation': 1.25, 'contrast': 1.25, 'wb_shift': -0.3, 'mg_shift': 0.15,  'vmin': 0.1, 'noise_sigma': 3.0, 'abs_per_slice': False},
 }
 
 
@@ -2765,7 +2769,8 @@ class MUSEObservation:
         'linear'; noise_sigma: 'equalize' spreads the pixels above the sky noise, median + noise_sigma robust sigmas, and leaves the noise
         black; None equalizes every pixel). The intensity mapping is computed once per regime from the data minus background of the whole valid field and shared
         by every plot of that regime, so the field plot and the data, model and residual panels have the same colours and brightness
-        ('log': from the floor vmin to 0.85 of the brightest pixel of the field).
+        ('log': from the floor vmin to 0.85 of the brightest pixel of the field). 'zoom_pad': the padding [px] of zoom_in, see
+        _sources_ROI.
         Edit in place, e.g. ob.display['scale'] = 'equalize' or ob.display['sparse']['saturation'] = 1.5: the mapping follows.
         ResetDisplay() restores the defaults. Untouched settings follow DISPLAY_DEFAULTS when they change (autoreload). Not saved by
         SaveState.
@@ -2805,6 +2810,7 @@ class MUSEObservation:
         if scale not in ('equalize', 'log', 'linear'):
             raise ValueError(f"display['scale'] must be 'equalize', 'log' or 'linear', got {scale!r}.")
         colours = {key: settings[key] for key in ('saturation', 'contrast', 'wb_shift', 'mg_shift')}
+        abs_per_slice = settings.get('abs_per_slice', scale != 'equalize')
         λ = np.linspace(440, 750, self.N_wvl_full if regime == 'full' else self.N_wvl) # false colours
 
         key = (regime, scale, cmap, tuple(sorted(settings.items())))
@@ -2812,7 +2818,7 @@ class MUSEObservation:
         if key not in cache:
             cube = torch.as_tensor(self.cube_full if regime == 'full' else self.cube_sparse)[self.ROI_plot].float().cpu()
             reference = (cube - self._display_background(regime).view(-1, 1, 1)).numpy()
-            if scale != 'equalize': # as DisplaySpectralCube takes it
+            if abs_per_slice: # as DisplaySpectralCube takes it
                 reference = np.abs(reference)
             del cube
             if cmap is None: # RGB rendering
@@ -2826,7 +2832,7 @@ class MUSEObservation:
             cache[key] = (low, high)
         low, high = cache[key]
 
-        kwargs = dict(wavelengths=λ, cmap=cmap, scale=scale, **colours)
+        kwargs = dict(wavelengths=λ, cmap=cmap, scale=scale, abs_per_slice=abs_per_slice, **colours)
         if scale == 'equalize':
             kwargs['levels'] = low
         else:
@@ -2834,9 +2840,25 @@ class MUSEObservation:
         return kwargs
 
 
-    def DisplayField(self, cmap=None):
+    def _sources_ROI(self) -> tuple:
+        ''' The square region holding all the sources of the catalog (for zoom_in), with a margin of half a PSF stamp (PSF_size / 2,
+            the extent of the simulated PSFs) plus display['zoom_pad'] pixels, inside the cube. The whole valid field without sources. '''
+        table = self.sources_table
+        if table is None or len(table) == 0:
+            return self.ROI_plot
+        H, W = self.cube_sparse.shape[-2:]
+        x, y = table['x_peak'].to_numpy(dtype=float), table['y_peak'].to_numpy(dtype=float)
+        half = max(np.ptp(x), np.ptp(y)) / 2 + self.PSF_size / 2 + self.display.get('zoom_pad', DISPLAY_DEFAULTS['zoom_pad'])
+        x_c, y_c = (x.min() + x.max()) / 2, (y.min() + y.max()) / 2
+        x0, x1 = max(0, int(np.floor(x_c - half))), min(W, int(np.ceil(x_c + half)) + 1)
+        y0, y1 = max(0, int(np.floor(y_c - half))), min(H, int(np.ceil(y_c + half)) + 1)
+        return (Ellipsis, slice(y0, y1), slice(x0, x1))
+
+
+    def DisplayField(self, cmap=None, zoom_in=False):
         """ Displays the white-light image of the field (data minus background) with the sources of the catalog, labelled by name or
-            ID; rendered as the data panel of DisplaySimulation (see display). """
+            ID; rendered as the data panel of DisplaySimulation (see display). zoom_in: only the region of the sources (see
+            _sources_ROI), at the brightness of the whole field. """
         if self.sources_table is None:
             raise ValueError("There are no sources: run DetectSources() or AddSources() first.")
 
@@ -2848,7 +2870,7 @@ class MUSEObservation:
         DisplaySpectralCube(
             self.cube_sparse - background,
             sources      = src_table,
-            ROI          = self.ROI_plot,
+            ROI          = self._sources_ROI() if zoom_in else self.ROI_plot,
             show_markers = True,
             show_ids     = True,
             figsize      = (8, 8),
@@ -3330,7 +3352,8 @@ class MUSEObservation:
         return bg_vals.view(N_λ, 1, 1)
 
 
-    def PlotSourceSpectra(self, src_ids=None, title='Sources spectra', show_sparse=True, plot_residual=False, smooth_kernel=None, figsize=(10, 6)):
+    def PlotSourceSpectra(self, src_ids=None, title='Sources spectra', show_sparse=False, plot_residual=False, smooth_kernel=None, figsize=(10, 6),
+                          legend_max=12):
         """
             Plots the spectra of the sources: the disentangled spectra once SimulateField() has run, the approximate PSF-core estimates
             before that (with a warning).
@@ -3342,13 +3365,17 @@ class MUSEObservation:
             title : str
                 Plot title.
             show_sparse : bool
-                Whether to show sparse wavelength samples as scatter points.
+                Whether to show the sparse wavelength samples as dots on the lines (off by default). The legend has one entry per
+                source, labelled with its name or ID, drawn as its line (with a dot when show_sparse).
             plot_residual : bool
                 Whether to plot residual spectra instead of the original spectra (not implemented yet).
             smooth_kernel : int or None
                 Boxcar smoothing kernel size for full spectra visualization.
             figsize : tuple
                 Figure size (width, height) in inches.
+            legend_max : int or None
+                The most sources listed in the legend: with more, it lists the brightest ones (median flux over the spectrum), brightest
+                first, under the title "<legend_max> brightest of <N>" (e.g. in a crowded field). None lists every source.
         """
         if plot_residual:
             raise NotImplementedError("Residual spectra plotting is not properly implemented yet.")
@@ -3370,23 +3397,20 @@ class MUSEObservation:
 
         vmin = min(src_spectra_full.min().item(), src_spectra_sparse.min().item() if show_sparse else float('inf'))
 
+        legend_handles = [] # one per source: its line, with a dot when the sparse samples are shown
         for i, ID in enumerate(ids):
-            label = f'Source {self._label(ID)}'
-            plt.plot(λ_full, src_spectra_full[i],
-                     linewidth=0.25, alpha=(0.5 if show_smooth else 0.8), color=colors[i],
-                     label=f'{label} (full spectrum)')
+            plt.plot(λ_full, src_spectra_full[i], linewidth=0.25, alpha=(0.5 if show_smooth else 0.8), color=colors[i])
 
             if show_sparse:
-                plt.scatter(λ_sparse, src_spectra_sparse[i].numpy(),
-                            color=colors[i], marker='o', s=30, alpha=1.0,
-                            label=f'{label} (sparse samples)')
+                plt.scatter(λ_sparse, src_spectra_sparse[i].numpy(), color=colors[i], marker='o', s=30, alpha=1.0)
             if show_smooth:
                 spectrum_smooth = convolve(src_spectra_full[i].numpy(), Box1DKernel(smooth_kernel), boundary='extend')
-                plt.plot(λ_full, spectrum_smooth,
-                         linewidth=0.65, alpha=1, color=colors[i],
-                         label=label)
+                plt.plot(λ_full, spectrum_smooth, linewidth=0.65, alpha=1, color=colors[i])
 
-            plt.axhline(0, color='gray', linewidth=0.8)
+            legend_handles.append(Line2D([], [], color=colors[i], linewidth=1.5, marker='o' if show_sparse else None, markersize=5,
+                                        label=self._label(ID)))
+
+        plt.axhline(0, color='gray', linewidth=0.8)
 
         plt.xlabel('Wavelength, [nm]')
         plt.xlim(λ_full.min(), λ_full.max())
@@ -3394,8 +3418,13 @@ class MUSEObservation:
         plt.ylabel(r'Flux, [ $10^{-20} \frac{erg} {s \, \cdot \, cm^2 \, \cdot \, Å} ]$')
         plt.title(title)
 
-        if N < 10: # Don't plot it when too many sources are displayed to avoid cluttering the legend
-            plt.legend()
+        # A crowded field (hundreds of sources) lists only its brightest sources, so that the legend does not grow down the figure
+        if legend_max is not None and N > legend_max:
+            brightness = torch.nan_to_num(torch.as_tensor(src_spectra_full).float().nanmedian(dim=-1).values, nan=-np.inf)
+            brightest  = torch.argsort(brightness, descending=True)[:legend_max].tolist()
+            plt.legend(handles=[legend_handles[i] for i in brightest], title=f'{legend_max} brightest of {N}', fontsize='small')
+        elif N > 0:
+            plt.legend(handles=legend_handles)
 
         plt.grid(alpha=0.3)
         plt.tight_layout()
@@ -3414,14 +3443,15 @@ class MUSEObservation:
         plt.show()
 
 
-    def DisplaySimulation(self, plot_profiles=True, full_spectrum=False, cmap=None, focus_on_src=None) -> None:
+    def DisplaySimulation(self, plot_profiles=True, full_spectrum=False, cmap=None, focus_on_src=None, zoom_in=False) -> None:
         """
         Renders the data, the simulation and the residual side by side, optionally with the radial profiles of the sources. The model
         field carries no background (SimulateField solves it separately), so the background is subtracted from the data in every panel
         and in the profiles. Simulates the field first if it is not simulated yet. The three panels, the zooms and DisplayField share one
         rendering and intensity mapping per spectral regime (see display), so their colours and brightness can be compared.
 
-        focus_on_src: the ID or name of a source to zoom on; None shows the whole valid field.
+        focus_on_src: the ID or name of a source to zoom on (its PSF stamp); None shows the whole valid field, or with zoom_in the region
+        of all the sources (see _sources_ROI).
         """
         self._ensure_model()
         if (self.simulated_full if full_spectrum else self.simulated_sparse) is None:
@@ -3438,7 +3468,7 @@ class MUSEObservation:
             (y0, y1), (x0, x1) = self.sources.slices_global[self._positions([ID])[0]]
             ROI_ = (Ellipsis, slice(y0, y1), slice(x0, x1))
         else:
-            ROI_ = self.ROI_plot
+            ROI_ = self._sources_ROI() if zoom_in else self.ROI_plot
 
         display_kwargs = self._display_kwargs(regime, cmap) # the mapping of the whole valid field, also for a zoom
 
@@ -3448,7 +3478,7 @@ class MUSEObservation:
         diff_c = (data_c - model_[ROI_].to(data_.device)) * mask_[ROI_].to(data_.device)
 
         fig, axes = plt.subplots(1, 3, figsize=(18, 6))
-        for ax, arr, title in zip(axes, [data_c, model_[ROI_], diff_c], ['Data − background', 'Model', 'Residual']):
+        for ax, arr, title in zip(axes, [data_c, model_[ROI_], diff_c], ['Data − background', 'Model', 'abs(Residual)']):
             DisplaySpectralCube(arr, title=title, show=False, ax=ax, **display_kwargs)
 
         plt.tight_layout()
@@ -3820,71 +3850,82 @@ class MUSEObservation:
 
 
     def _summary(self) -> str:
-        name  = Path(self.cube_path).name if self.cube_path is not None else 'MUSE NFM cube'
-        lines = [f"MUSEObservation: {name}"]
+        """ The state of the OB, printed by repr: the input data, the observing conditions and the simulation. """
+        item = lambda key, value, width: f"- {key + ':':<{width}}{value}"
 
-        if self.primary_header is not None:
-            info = [str(self.primary_header.get('OBJECT', '')).strip()]
-            if 'DATE-OBS' in self.primary_header:
-                info.append(f"observed {self.primary_header['DATE-OBS']}")
-            if 'EXPTIME' in self.primary_header:
-                info.append(f"{float(self.primary_header['EXPTIME']):.0f} s")
-            lines.append("  Target      " + ', '.join(i for i in info if i))
-        if self.raw_path is not None:
-            conditions = []
-            telemetry = self.reduced_telemetry
-            if isinstance(telemetry, pd.DataFrame) and len(telemetry):
-                row = telemetry.iloc[0]
-                value = lambda key: float(row[key]) if key in row and pd.notna(row[key]) else None
-                if value('Airmass')         is not None: conditions.append(f"airmass {value('Airmass'):.2f}")
-                if value('Seeing (header)') is not None: conditions.append(f"seeing {value('Seeing (header)'):.2f}\"")
-                if value('Tau0 (header)')   is not None: conditions.append(f"tau0 {value('Tau0 (header)') * 1e3:.1f} ms")
-                if value('NGS mag')         is not None: conditions.append(f"NGS {value('NGS mag'):.1f} mag")
-            lines.append(f"  Telemetry   {Path(self.raw_path).name}" + (f": {', '.join(conditions)}" if conditions else ''))
-
+        # ── Input data ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
         H, W = self.cube_full.shape[-2:]
         λ = np.asarray(self.λ_full, dtype=float)
-        lines.append(f"  Cube        {W} x {H} px, {self.N_wvl_full} slices {λ.min():.1f}-{λ.max():.1f} nm, {self.N_wvl} sparse bins")
+        name = Path(self.cube_path).name if self.cube_path is not None else 'MUSE NFM cube'
+        lines = ["Input data info:",
+                 item('Cube',     f"{name} ({W} × {H} × {self.N_wvl_full})", 11),
+                 item('λ range',  f"{λ.min():.1f}-{λ.max():.1f} nm, {self.N_wvl} sparse bins", 11),
+                 item('Raw file', Path(self.raw_path).name if self.raw_path is not None else 'none', 11)]
 
+        # ── Observing conditions: the headers and the telemetry ────────────────────────────────────────────────────────────────────
+        params = []
+        header = self.primary_header
+        if header is not None:
+            if str(header.get('OBJECT', '')).strip(): params.append(('Target',   str(header['OBJECT']).strip()))
+            if 'DATE-OBS' in header:                  params.append(('Observed', header['DATE-OBS']))
+            if 'EXPTIME' in header:                   params.append(('Exposure', f"{float(header['EXPTIME']):.0f} s"))
+        telemetry = self.reduced_telemetry if self.raw_path is not None else None
+        if isinstance(telemetry, pd.DataFrame) and len(telemetry):
+            row   = telemetry.iloc[0]
+            value = lambda key: float(row[key]) if key in row and pd.notna(row[key]) else None
+            # Ground-layer fraction: GALACSI's estimate from the LGS WFSs, else MASS-DIMM's
+            GLF = [value(f'LGS{i}_TUR_GND') for i in range(1, 5)]
+            GLF = np.mean([g for g in GLF if g is not None]) if any(g is not None for g in GLF) else value('MASS-DIMM Cn2 fraction at ground')
+            if value('NGS mag')         is not None: params.append(('NGS',     f"{value('NGS mag'):.1f} mag"))
+            if value('Seeing (header)') is not None: params.append(('Seeing',  f"{value('Seeing (header)'):.2f}\""))
+            if value('Airmass')         is not None: params.append(('Airmass', f"{value('Airmass'):.2f}"))
+            if value('Tau0 (header)')   is not None: params.append(('τ₀',      f"{value('Tau0 (header)') * 1e3:.1f} ms"))
+            if GLF is not None:                      params.append(('GLF',     f"{GLF:.2f}"))
+        lines += ["", "OB params:"] + ([item(key, val, 11) for key, val in params] or ["- unknown (no headers or telemetry)"])
+
+        # ── Simulation ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
+        lines += ["", "Simulation:"]
         table = self.sources_table
         if table is None or len(table) == 0:
-            lines.append("  Sources     none: DetectSources() or AddSources()")
+            lines.append(item('Num. sources', 'None', 16))
         else:
             fitted = int((table['weight'] > 1e-6).sum())
             named  = [n for n in table['name'] if n]
-            text   = f"{len(table)}, IDs {table.index.tolist()}" if len(table) <= 12 else f"{len(table)}, IDs {table.index.min()}..{table.index.max()}"
-            text  += f": {fitted} used for the PSF fit, {len(table) - fitted} simulated only"
-            if named:
-                text += f"; named {named[:6]}{'...' if len(named) > 6 else ''}"
-            lines.append(f"  Sources     {text}")
+            text   = f"{len(table)} ({fitted} fitted, {len(table) - fitted} simulated only"
+            if named: # the names when a few, their number in a crowded field
+                text += f"; named {', '.join(named)}" if len(named) <= 6 else f"; {len(named)} named"
+            text  += ")"
+            lines.append(item('Num. sources', text, 16))
 
+        model_name = {'tiptorch': 'TipTorch', 'psfao': 'PSFAO', 'moffat': 'Moffat', 'gaussian': 'Gaussian'}.get(self.model_type, self.model_type)
         if self.PSF_model is None:
-            lines.append(f"  PSF model   {self.model_type}, not built yet: built from the calibrator prediction on first use")
+            lines.append(item('PSF model', f"{model_name}, not built", 16))
         else:
-            calibrator = f", calibrator {self._calibrator_path.name}" if self._calibrator_path is not None else ''
             if self.fit_history:
                 parts = sorted({part for entry in self.fit_history for part in entry['fit']})
-                state = f"fitted ({', '.join(parts)}; {len(self.fit_history)} run{'s' if len(self.fit_history) > 1 else ''})"
+                state = f"fitted ({', '.join(parts)}; {len(self.fit_history)} run{'s' if len(self.fit_history) > 1 else ''}"
                 loss_weights = self._last_fit_loss_weights()
-                if loss_weights:
-                    state += f", loss weights {loss_weights}"
+                state += f"; loss weights {loss_weights})" if loss_weights else ")"
             else:
-                state = "calibrator prediction, not fitted"
-            lines.append(f"  PSF model   {self.model_type}{calibrator}: {state}")
+                state = "initial guess"
+            lines.append(item('PSF model', f"{model_name}, {state}", 16))
+            if self._calibrator_path is not None:
+                lines.append(item('Calibrator', self._calibrator_path.name, 16))
             if self.NGS_jitter > 0:
-                lines.append(f"              NGS J = {self.NGS_mag:.1f}, fainter than the calibrator's training stars: +{self.NGS_jitter:.0f} mas "
-                             f"jitter added to the prediction")
-            if table is not None and len(table) and not self._same_geometry(self._model_sources, self._source_geometry(table.reset_index())):
-                lines.append("              the sources changed: the model is rebuilt on next use, keeping the fitted PSF")
+                lines.append(item('NGS jitter', f"+{self.NGS_jitter:.0f} mas added to the prediction (NGS J = {self.NGS_mag:.1f} from the IRLOS "
+                                                f"flux, fainter than the calibrator's training stars)", 16))
 
-        def regime_state(simulated, regime):
-            if self._disentangled[regime]:
-                stride = self._λ_stride_spectra if regime == 'full' else None
-                return 'disentangled' + (f' (PSFs: 1 slice in {stride} simulated)' if stride is not None and stride > 1 else '')
-            return 'simulated' if simulated is not None else 'not simulated'
-        lines.append(f"  Simulation  sparse: {regime_state(self.simulated_sparse, 'sparse')}, full: {regime_state(self.simulated_full, 'full')}")
+        lines.append(item('Sparse cube', 'present' if self.simulated_sparse is not None else 'not simulated', 16))
+        lines.append(item('Full cube',   'present' if self.simulated_full   is not None else 'not simulated', 16))
+        stride = self._λ_stride_spectra
+        lines.append(item('Full spectra', ('present' + (f" (PSFs: 1 slice in {stride} simulated)" if stride is not None and stride > 1 else ''))
+                                          if self._disentangled['full'] else 'not extracted', 16))
         if self.λ_stride > 1:
-            lines.append(f"              full-spectrum PSFs: 1 slice in {self.λ_stride} simulated, the others interpolated (λ_stride)")
+            lines.append(item('λ_stride', f"{self.λ_stride} (full-spectrum PSFs: 1 slice in {self.λ_stride} simulated, the others interpolated)", 16))
+        if self.PSF_model is not None and table is not None and len(table) and \
+           not self._same_geometry(self._model_sources, self._source_geometry(table.reset_index())):
+            lines.append(item('Note', "the sources changed: the model is rebuilt on next use, keeping the fitted PSF", 16))
+
         return '\n'.join(lines)
 
 

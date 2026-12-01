@@ -67,12 +67,13 @@ ob # target, conditions, cube, sources, PSF model and simulation state
 # `DisplayField` and `DisplaySimulation` (all panels, zooms included) share one rendering, stored in `ob.display`: data minus background
 # in log scale and false colours, with one intensity mapping per spectral regime computed from the data of the whole field, so colours and
 # brightness can be compared between all the plots. E.g. `ob.display['sparse']['saturation'] = 1.5`, or `ob.display['scale'] = 'equalize'`
-# for a histogram-equalized brightness.
+# for a histogram-equalized brightness. `zoom_in=True` shows only the region of the sources: their bounding box with a margin of half a
+# PSF stamp (`PSF_size / 2`) plus `ob.display['zoom_pad']` pixels.
 
 #%%
 ob.DetectSources(nsigma=35, threshold='auto')
 ob.NameSources({0: 'A', 1: 'B'}) # the two point sources of the quasar field
-ob.DisplayField()
+ob.DisplayField(zoom_in=True) # zoom_in: only the region of the sources
 ob.sources_table
 
 #%% [markdown]
@@ -97,7 +98,7 @@ ob.sources_table
 
 #%%
 ob.SimulateField()
-ob.DisplaySimulation(plot_profiles=True)  # data minus background, model, residual; the radial profiles below
+ob.DisplaySimulation(plot_profiles=True, zoom_in=True)  # data minus background, model, residual; the radial profiles below
 
 #%% [markdown]
 # The fit refines the prediction on the sources with weight > 0:
@@ -119,7 +120,7 @@ ob.DisplaySimulation(plot_profiles=True)  # data minus background, model, residu
 #%%
 ob.FitPSFModel(fit=['PSF', 'astrometry', 'photometry'], repeat=2, max_iter=100, AO_weight=4, λ_weights={928: 0})
 ob.SimulateField()
-ob.DisplaySimulation(plot_profiles=True)
+ob.DisplaySimulation(plot_profiles=True, zoom_in=True)
 ob
 
 #%% [markdown]
@@ -136,7 +137,7 @@ ob # "the sources changed: the model is rebuilt on next use, keeping the fitted 
 
 #%%
 ob.SimulateField() # rebuilds the model: prints what was kept
-ob.DisplaySimulation(plot_profiles=False)
+ob.DisplaySimulation(plot_profiles=False, zoom_in=True)
 
 #%% [markdown]
 # ## 4. Full spectrum
