@@ -35,10 +35,23 @@ dependencies = [
     "pooch",
     "gdown",
     "pytorch-minimize",
+    "matplotlib",          # imported by tiptorch.tools.utils
+    "seaborn",             # imported by tiptorch.tools.utils
+    "photutils>=2.0",      # imported by tiptorch.tools.utils
+    "tqdm",
+    # The repo-level tools (tools/observations.py, the MUSE NFM calibrator, data_processing/) and the examples/ notebooks
+    "pandas",
+    "scikit-learn",
+    "scikit-image",
+    "requests",
+    "jupyterlab",
 ]
 
 [project.optional-dependencies]
-cupy = ["cupy"]
+# CuPy wheels, one per CUDA major version: pick the one of PyTorch (python -c "import torch; print(torch.version.cuda)"), whose CUDA
+# libraries CuPy uses. The plain 'cupy' package on PyPI is source-only and would be compiled, which needs the CUDA toolkit.
+cupy-cuda12 = ["cupy-cuda12x"]
+cupy-cuda13 = ["cupy-cuda13x"]
 dev = [
     "matplotlib",
     "seaborn",

@@ -11,8 +11,8 @@
       - python + NumPy/SciPy/Sklearn + Intel MKL on Intel systems  
       - common libs + pip requirements (pytorch-minimize, photutils, etc.)  
   • Invokes mamba (or conda) to build the env verbosely.
-  • Installs PyTorch (CUDA or CPU) via pip after environment creation.
-  • Installs CuPy and cuda-python on CUDA systems.
+  • Installs PyTorch with uv, which picks the build matching the GPU driver (the CPU build without an NVIDIA GPU).
+  • Installs CuPy (matching PyTorch's CUDA version) and cuda-python on CUDA systems.
   • Attempts to install pytorch-minimize from PyPI first; if that fails, falls back to GitHub.
   • Installs tiptorch in editable mode.
   
@@ -38,7 +38,7 @@ if ($env:OS -ne 'Windows_NT') {
 
 # ─── 2) Install mamba if not present (recommended for speed) ──────────────────
 if (-not (Get-Command mamba -ErrorAction SilentlyContinue)) {
-    if ($InstallMamba -or (-not $InstallMamba.IsPresent)) {
+    if ($InstallMamba) {
         Write-Host "→ mamba not found. Installing into base for faster solving…" -ForegroundColor Cyan
         conda install -n base mamba -c conda-forge -y
         if ($LASTEXITCODE -eq 0) {
@@ -47,7 +47,7 @@ if (-not (Get-Command mamba -ErrorAction SilentlyContinue)) {
             Write-Host "⚠️  Failed to install mamba. Continuing with conda." -ForegroundColor Yellow
         }
     } else {
-        Write-Host "→ mamba not found, but installation skipped per user request." -ForegroundColor Yellow
+        Write-Host "→ mamba not found: using conda (pass -InstallMamba to install mamba into the base environment)." -ForegroundColor Yellow
     }
 } else {
     Write-Host "→ mamba is already installed." -ForegroundColor Green
@@ -61,27 +61,21 @@ Write-Host "→ Using solver: $Solver" -ForegroundColor Cyan
 $CpuVendor = (Get-CimInstance Win32_Processor).Manufacturer
 $IntelCPU  = $CpuVendor -match 'Intel'
 
-# Enhanced CUDA detection - checks nvidia-smi AND CUDA runtime
+# NVIDIA GPU detection: a GPU needs a working driver, and `nvidia-smi -L` lists the GPUs. The CUDA version in the header of `nvidia-smi`
+# is the highest one the driver supports; uv picks the PyTorch build from the driver (step 7). The CUDA toolkit (nvcc) is not needed.
 $CudaPresent = $false
-$CudaVersion = "Unknown"
+$CudaVersion = "none"
 if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
-    try {
-        $NvidiaSmiOutput = & nvidia-smi --query-gpu=driver_version,cuda_version --format=csv,noheader,nounits 2>&1
-        if ($LASTEXITCODE -eq 0 -and $NvidiaSmiOutput -notmatch "No devices were found") {
-            $CudaPresent = $true
-            $CudaVersion = ($NvidiaSmiOutput -split ',')[1].Trim()
-            Write-Host "→ CUDA detected: version $CudaVersion" -ForegroundColor Green
-        }
-    }
-    catch {
-        Write-Host "→ nvidia-smi found but failed to execute properly." -ForegroundColor Yellow
+    $GpuList = & nvidia-smi -L 2>$null
+    if ($LASTEXITCODE -eq 0 -and ($GpuList -match '^GPU ')) {
+        $CudaPresent = $true
+        $SmiHeader = (& nvidia-smi 2>$null) -join "`n"
+        $CudaVersion = if ($SmiHeader -match 'CUDA Version:\s*([0-9.]+)') { $Matches[1] } else { 'unknown' }
+        Write-Host "→ NVIDIA GPU detected, the driver supports CUDA $CudaVersion" -ForegroundColor Green
     }
 }
-
-# Additional check for CUDA runtime libraries
-if (-not $CudaPresent -and (Test-Path "$env:CUDA_PATH\bin\nvcc.exe")) {
-    $CudaPresent = $true
-    Write-Host "→ CUDA toolkit found via CUDA_PATH environment variable" -ForegroundColor Green
+if (-not $CudaPresent) {
+    Write-Host "→ No NVIDIA GPU detected (nvidia-smi missing or lists no GPU)" -ForegroundColor Yellow
 }
 
 Write-Host "→ Detected: PLATFORM=windows, INTEL_CPU=$IntelCPU, CUDA_AVAILABLE=$CudaPresent" -ForegroundColor Cyan
@@ -140,12 +134,11 @@ $Yml += '  - asdf'
 $Yml += '  - asdf-astropy'
 $Yml += '  - mpl-scatter-density'
 $Yml += '  - ipykernel'
+$Yml += '  - jupyterlab'
 
-# Development packages (only if Development flag is set)
+# Development packages (only if Development flag is set). torchmetrics and pytorch-model-summary are installed with pip after
+# PyTorch (step 7): their conda-forge builds depend on conda's own PyTorch.
 if ($Development) {
-    $Yml += '  - jupyterlab'
-    $Yml += '  - torchmetrics'
-    $Yml += '  - pytorch-model-summary'
     $Yml += '  - imbalanced-learn'
     $Yml += '  - shap'
     $Yml += '  - networkx'
@@ -186,19 +179,47 @@ Write-Host "→ Generated environment.yml" -ForegroundColor Green
 # ─── 6) Create the environment ───────────────────────────────────────────────
 Write-Host "`n▶ Creating environment '$EnvName' with $Solver (this may take a while)…" -ForegroundColor Cyan
 & $Solver env create -f environment.yml -v
-
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "❌ Failed to create the environment '$EnvName'. If it already exists, remove it first: conda env remove -n $EnvName" -ForegroundColor Red
+    exit 1
+}
 Write-Host "`n✅ Environment '$EnvName' created." -ForegroundColor Green
 
-# ─── 7) Install PyTorch via pip with CUDA support ──────────────────────────
+# ─── 6.5) The environment's own Python, by full path ───────────────────────
+# From here on, python, pip and uv are called by the environment's full path, never through `conda run` + PATH: a PATH that already
+# starts with another environment (a VS Code terminal with a selected interpreter, for instance) would send them there. The
+# environment's folders are put first on PATH, as `conda activate` does, for the DLLs and for any tool started by pip.
+$EnvPrefix = (conda env list --json | Out-String | ConvertFrom-Json).envs |
+    Where-Object { (Split-Path $_ -Leaf) -eq $EnvName } | Select-Object -First 1
+$Py = if ($EnvPrefix) { Join-Path $EnvPrefix 'python.exe' } else { $null }
+if (-not $Py -or -not (Test-Path $Py)) {
+    Write-Host "❌ Could not find the Python of environment '$EnvName' (prefix: '$EnvPrefix')." -ForegroundColor Red
+    exit 1
+}
+$env:PATH = @($EnvPrefix, "$EnvPrefix\Library\mingw-w64\bin", "$EnvPrefix\Library\usr\bin", "$EnvPrefix\Library\bin",
+              "$EnvPrefix\Scripts", "$EnvPrefix\bin", $env:PATH) -join ';'
+Write-Host "→ Environment prefix: $EnvPrefix" -ForegroundColor Cyan
+
+# ─── 7) Install PyTorch ─────────────────────────────────────────────────────
+# uv picks the PyTorch build that matches the driver: the newest CUDA index the driver supports on NVIDIA machines, the CPU build
+# otherwise. A fixed index ages (the cu128 index stopped at PyTorch 2.11). torchaudio is not installed: TipTorch does not use it, and
+# its last release would hold PyTorch back.
+Write-Host "`n→ Installing PyTorch, with the build that uv picks for this machine…" -ForegroundColor Cyan
+& $Py -m pip install uv
+if ($LASTEXITCODE -eq 0) {
+    & $Py -m uv pip install --python $Py torch torchvision --torch-backend=auto
+}
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "❌ Failed to install PyTorch." -ForegroundColor Red
+    exit 1
+}
+Write-Host "✅ Successfully installed PyTorch." -ForegroundColor Green
+
 if ($CudaPresent) {
-    Write-Host "`n→ Installing PyTorch with CUDA 12.8 support…" -ForegroundColor Cyan
-    Write-Host "→ Using CUDA index: https://download.pytorch.org/whl/cu128" -ForegroundColor Cyan
-    conda run -n $EnvName pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128
-    
     # Verify CUDA installation
     Write-Host "→ Verifying PyTorch CUDA installation…" -ForegroundColor Cyan
     $env:KMP_DUPLICATE_LIB_OK = "TRUE"
-    $CudaCheck = conda run -n $EnvName python -c "import torch; print(f'CUDA available: {torch.cuda.is_available()}'); print(f'CUDA version: {torch.version.cuda}'); print(f'Device count: {torch.cuda.device_count()}')" 2>&1
+    $CudaCheck = & $Py -c "import torch; print(f'CUDA available: {torch.cuda.is_available()}'); print(f'CUDA version: {torch.version.cuda}'); print(f'Device count: {torch.cuda.device_count()}')" 2>&1
     if ($CudaCheck -match "CUDA available: True") {
         Write-Host "✅ PyTorch CUDA verification successful." -ForegroundColor Green
         Write-Host "   $CudaCheck" -ForegroundColor Gray
@@ -208,26 +229,28 @@ if ($CudaPresent) {
         Write-Host "   Refusing to silently continue with CPU PyTorch on a CUDA machine." -ForegroundColor Red
         exit 1
     }
-} else {
-    Write-Host "`n→ Installing PyTorch CPU-only version…" -ForegroundColor Cyan
-    conda run -n $EnvName pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu
 }
 
-if ($LASTEXITCODE -eq 0) {
-    Write-Host "✅ Successfully installed PyTorch." -ForegroundColor Green
-} else {
-    Write-Host "❌ Failed to install PyTorch." -ForegroundColor Red
-    exit 1
+# Development packages that need PyTorch: from PyPI, on top of the PyTorch above (their conda-forge builds bring conda's own PyTorch)
+if ($Development) {
+    Write-Host "→ Installing torchmetrics and pytorch-model-summary…" -ForegroundColor Cyan
+    & $Py -m pip install torchmetrics pytorch-model-summary
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "⚠️  Failed to install torchmetrics / pytorch-model-summary, but continuing…" -ForegroundColor Yellow
+    }
 }
 
-# ─── 7.5) Install CUDA development toolkit and CuPy ────────────────────────
+# ─── 7.5) Install CUDA Python bindings and CuPy ────────────────────────────
 Write-Host "`n" -NoNewline
 if ($CudaPresent) {
-    Write-Host "→ Installing CUDA development headers for CuPy…" -ForegroundColor Cyan
-    conda run -n $EnvName pip install cuda-python
-    
-    Write-Host "→ Installing CuPy for CUDA 12.x…" -ForegroundColor Cyan
-    conda run -n $EnvName pip install cupy-cuda12x
+    # cuda-python and the CuPy wheel must match the CUDA major version of PyTorch: PyTorch requires cuda-bindings of its own CUDA
+    # major (cu12x: <13), and CuPy uses PyTorch's CUDA libraries (nvrtc, cuBLAS, cuFFT)
+    $TorchCudaMajor = (& $Py -c "import torch; print(torch.version.cuda.split('.')[0])" | Select-Object -Last 1).Trim()
+    Write-Host "→ Installing CUDA Python bindings for CUDA $TorchCudaMajor.x…" -ForegroundColor Cyan
+    & $Py -m pip install "cuda-python==$TorchCudaMajor.*"
+
+    Write-Host "→ Installing CuPy for CUDA $TorchCudaMajor.x…" -ForegroundColor Cyan
+    & $Py -m pip install "cupy-cuda${TorchCudaMajor}x"
 } else {
     Write-Host "→ CUDA not available, skipping CuPy installation" -ForegroundColor Yellow
 }
@@ -245,7 +268,7 @@ if (-not (conda info --envs | Select-String "$EnvName")) {
 }
 
 Write-Host "`n→ Attempting to install 'pytorch-minimize' from PyPI…" -ForegroundColor Cyan
-conda run -n $EnvName pip install pytorch-minimize
+& $Py -m pip install pytorch-minimize
 
 if ($LASTEXITCODE -eq 0) {
     Write-Host "✅ Successfully installed 'pytorch-minimize' from PyPI." -ForegroundColor Green
@@ -259,7 +282,7 @@ if ($LASTEXITCODE -eq 0) {
         Write-Host "→ Found existing pytorch-minimize at ../pytorch-minimize" -ForegroundColor Green
     }
     Write-Host "→ Installing 'pytorch-minimize' from local Git repository at ../pytorch-minimize…" -ForegroundColor Cyan
-    conda run -n $EnvName pip install -e ../pytorch-minimize
+    & $Py -m pip install -e ../pytorch-minimize
 
     if ($LASTEXITCODE -eq 0) {
         Write-Host "✅ Successfully installed 'pytorch-minimize' from GitHub." -ForegroundColor Green
@@ -271,7 +294,7 @@ if ($LASTEXITCODE -eq 0) {
 
 # ─── 8.5) Install tiptorch package in editable mode ─────────────────────────
 Write-Host "`n→ Installing tiptorch package in editable (development) mode…" -ForegroundColor Cyan
-conda run -n $EnvName pip install -e .
+& $Py -m pip install -e .
 
 if ($LASTEXITCODE -eq 0) {
     Write-Host "✅ Successfully installed tiptorch in editable mode." -ForegroundColor Green
@@ -290,7 +313,7 @@ if ($IntelCPU) {
 # ─── 9) Verification ─────────────────────────────────────────────────────────
 Write-Host "`n→ Verifying numerical libraries…" -ForegroundColor Cyan
 $env:KMP_DUPLICATE_LIB_OK = "TRUE"
-conda run -n $EnvName python -c @"
+& $Py -c @"
 import sys
 print('Python:', sys.version)
 

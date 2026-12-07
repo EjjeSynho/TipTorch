@@ -145,7 +145,7 @@ try:
 except ImportError:
     xp = np
     use_cupy = False
-    warnings.warn("No GPU or CuPy installation detected. Using CPU/NumPy instead.")
+    warnings.warn("CuPy is not installed: data pre-processing uses NumPy on the CPU. PyTorch is not affected and runs on default_device.")
 
 except Exception as e:
     xp = np

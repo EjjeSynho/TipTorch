@@ -15,6 +15,10 @@ project_config.json
 *.pyo
 
 amd_aocl_wheels/
+amd_aocl_wheels
+
+# Virtual environment of the uv / pip installation (README)
+.venv/
 
 # Build / distribution artifacts
 dist/

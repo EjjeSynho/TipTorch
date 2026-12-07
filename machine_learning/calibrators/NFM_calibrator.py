@@ -33,7 +33,8 @@ logger.addHandler(logging.NullHandler())
 
 # Calibrator configs (NFM_calibrator_config.json: direct, NFM_factor_calibrator_config.json: factor, ETC_calibrator_config.json)
 CONFIGS_FOLDER    = Path(__file__).resolve().parent / 'configs'
-STD_DATASET_CACHE = Path(project_settings['MUSE_STD_data_folder']) / 'dataset_cache'
+# Training-only: None without 'MUSE_STD_data_folder' in project_config.json, so that inference (tools/observations.py) works on a fresh install
+STD_DATASET_CACHE = Path(project_settings['MUSE_STD_data_folder']) / 'dataset_cache' if project_settings.get('MUSE_STD_data_folder') else None
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -223,6 +224,8 @@ def dataset_cache_path() -> Path:
     STD-star dataset cache written by create_STD_dataset.py. The same file holds either regime, derotated PSFs (configs with
     PupilAngle 0) or raw frames (per-sample pupil angles); its 'derotated' entry tells which.
     """
+    if STD_DATASET_CACHE is None:
+        raise KeyError("'MUSE_STD_data_folder' is not set in project_config.json: it is needed to train the NFM calibrator.")
     return STD_DATASET_CACHE / 'muse_STD_stars_dataset.pt'
 
 

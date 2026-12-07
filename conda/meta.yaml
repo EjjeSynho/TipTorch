@@ -15,35 +15,37 @@ build:
 
 requirements:
   host:
-    - python >=3.10
+    - python >=3.11
     - pip
     - setuptools >=64
     - setuptools-scm >=8
+  # Must match [project] dependencies in pyproject.toml ('pip check' below verifies it)
   run:
-    - python >=3.10
+    - python >=3.11
     - pytorch
     - torchvision
     - numpy >=2.0
     - scipy
-    - astropy
+    - astropy >=7.0
     - pyyaml
     - tabulate
     - pooch
     - gdown
+    - pytorch-minimize
+    - matplotlib-base
+    - seaborn-base
+    - photutils >=2.0
+    - tqdm
     - pillow
+    - pandas
+    - scikit-learn
+    - scikit-image
+    - requests
+    - jupyterlab
 
+# The imports are tested in run_test.py, next to this file: importing tiptorch._config downloads the resource packs, which goes to a
+# temporary TIPTORCH_CACHE there instead of ~/.tiptorch
 test:
-  imports:
-    - tiptorch
-    - tiptorch._config
-    - tiptorch.PSF_models.TipTorch
-    - tiptorch.PSF_models.IRDIS_wrapper
-    - tiptorch.PSF_models.NFM_wrapper
-    - tiptorch.managers.config_manager
-    - tiptorch.managers.input_manager
-    - tiptorch.tools.utils
-    - tiptorch.tools.normalizers
-    - tiptorch.tools.cubic_splines
   requires:
     - pip
   commands:
