@@ -72,15 +72,24 @@ pip install -e .
 
 ## Getting started
 
-Activate the environment and start Jupyter:
+The examples in [examples/](examples/) walk through the analysis of a MUSE NFM observation:
+
+- [MUSE_quasar_example.py](examples/MUSE_quasar_example.py): a lensed quasar, from the PSF prediction and fit to the spectra, PSFs and FITS products of the sources;
+- [MUSE_OB_example.ipynb](examples/MUSE_OB_example.ipynb): a field of galaxies with one point source.
+
+Set the paths to your files at the top of each example (`data_folder` and the file names). In your own scripts and notebooks, the same import works from any folder:
+
+```python
+from tiptorch.MUSE import MUSEObservation
+```
+
+The `.py` example is made of cells (`#%%`). In VS Code, with the Python and Jupyter extensions, select the environment's interpreter and click "Run Cell" above each cell. The notebook opens in VS Code as well, or in Jupyter Lab:
 
 ```bash
 source .venv/bin/activate        # uv or pip (Windows: .venv\Scripts\activate)
 conda activate TipTorch          # conda
 jupyter lab
 ```
-
-Then open the notebooks in [examples/](examples/). In VS Code, select the environment's interpreter instead.
 
 
 ## Updating
@@ -91,10 +100,12 @@ uv pip install -e . --torch-backend=auto   # uv
 pip install -e .                           # conda or pip, in the activated environment
 ```
 
+The instrument files and calibrators in `~/.tiptorch` update by themselves: TipTorch checks for new versions when it is imported, once a day.
+
 
 ## Settings and data
 
-On first use, TipTorch downloads instrument files and calibrator weights into `~/.tiptorch`; set the `TIPTORCH_CACHE` environment variable to use another folder. The `project_config.json` file there selects the device (`"cuda:0"`, `"cuda:1"`, ... or `"cpu"`).
+On first use, TipTorch downloads instrument files and calibrator weights into `~/.tiptorch`; set the `TIPTORCH_CACHE` environment variable to use another folder. The `project_config.json` file there selects the device (`"cuda:0"`, `"cuda:1"`, ... or `"cpu"`); `"update_resources": false` keeps the installed files as they are.
 
 
 ## License

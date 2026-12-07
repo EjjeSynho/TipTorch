@@ -9,7 +9,7 @@ Checked:
   - GetPSFs(spectral='full') of the sources and at a field position against the exact PSFs, LSTRIDE in their headers;
   - simulate_range: a sub-range (the bounds off the nodes) is the corresponding part of the full-spectrum PSFs;
   - Export: LSTRIDE in the SPECTRA table (the stride of the disentangling) and in the PSF extensions;
-  - SaveState / LoadState: the provenance of the spectra is restored, the λ_stride of the new OB is kept.
+  - SaveState / LoadState: the provenance of the spectra and the λ_stride setting are restored (the one of the new OB is replaced).
 
 Spectra errors are relative to the median |flux| of each source, the background error to the median |background|, the field error to
 the field maximum. Results: tests/runs/OB_interpolated_spectrum/results.json. ~2-3 min, a few GB of GPU memory.
@@ -179,8 +179,8 @@ def main():
 
         ob = load_ob(device, λ_stride=3)
         ob.LoadState(state, device=device)
-        check('LoadState: provenance of the spectra restored, the λ_stride of the new OB kept',
-              ob._λ_stride_spectra == stride and ob.λ_stride == 3 and f'PSFs: 1 slice in {stride} simulated' in repr(ob))
+        check('LoadState: provenance of the spectra and the λ_stride setting restored',
+              ob._λ_stride_spectra == stride and ob.λ_stride == stride and f'PSFs: 1 slice in {stride} simulated' in repr(ob))
     print(repr(ob))
     ob.cleanup()
 

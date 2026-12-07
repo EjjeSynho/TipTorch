@@ -42,8 +42,11 @@ def _parse_pack_list(txt_path: Path) -> list[str]:
         line = raw.strip()
         if not line:
             continue
-        # Normalise Windows .\ and Unix ./ prefixes, then convert to forward slashes
-        lines.append(PurePosixPath(Path(line)).as_posix().lstrip("./"))
+        # Windows separators first: on Linux / macOS Path() keeps a backslash as a character of the name ('.\\weights\\x.pth')
+        line = line.replace("\\", "/")
+        while line.startswith("./"):
+            line = line[2:]
+        lines.append(PurePosixPath(line).as_posix().lstrip("/"))
     return lines
 
 
@@ -160,10 +163,11 @@ def build_registry(scan_dir: Path | None = None) -> Path:
 #  END-USER TOOLS - fetch & install
 # ══════════════════════════════════════════════════════════════
 
-def fetch_registry() -> dict:
+def fetch_registry(refresh: bool = False, timeout: float = 30) -> dict:
     """
-    Download the registry JSON from GDrive using the hard-coded
-    ``REGISTRY_GDRIVE_ID``.  Returns the parsed dict.
+    The registry of the resource packs (``registry_url`` of project_config.json), as a dict. A copy is kept in TEMP_DIR/registry.json:
+    refresh=False reads it when it exists, refresh=True downloads the current registry. The copy is replaced only by a download that
+    parses, so a failed or broken download keeps the previous one.
     """
     from tiptorch._config import REGISTRY_URL, TEMP_DIR
     if not REGISTRY_URL:
@@ -171,14 +175,26 @@ def fetch_registry() -> dict:
                            "A developer must upload the registry and set the URL.")
 
     TEMP_DIR.mkdir(parents=True, exist_ok=True)
-    local = Path(pooch.retrieve(
-        url=_gdrive_download_url(REGISTRY_URL),
-        known_hash=None,               # registry itself is not hash-checked
-        fname="registry.json",
-        path=str(TEMP_DIR),
-        progressbar=False,
-    ))
-    return json.loads(local.read_text("utf-8"))
+    cached = TEMP_DIR / "registry.json"
+    if refresh or not cached.exists():
+        download = TEMP_DIR / "registry.download.json"
+        download.unlink(missing_ok=True) # without a known hash, pooch.retrieve returns a file that exists instead of downloading it
+        pooch_logger = pooch.get_logger()
+        pooch_level  = pooch_logger.level
+        pooch_logger.setLevel(logging.WARNING) # pooch logs every download of a file without a known hash: noise at each daily check
+        try:
+            pooch.retrieve(
+                url=_gdrive_download_url(REGISTRY_URL),
+                known_hash=None,               # registry itself is not hash-checked
+                fname=download.name,
+                path=str(TEMP_DIR),
+                downloader=pooch.HTTPDownloader(progressbar=False, timeout=timeout),
+            )
+        finally:
+            pooch_logger.setLevel(pooch_level)
+        json.loads(download.read_text("utf-8")) # raises on anything but a registry (e.g. an HTML error page)
+        download.replace(cached)
+    return json.loads(cached.read_text("utf-8"))
 
 
 def fetch_resource_pack(name: str, registry: dict, overwrite: bool = False) -> None:
@@ -198,17 +214,18 @@ def fetch_resource_pack(name: str, registry: dict, overwrite: bool = False) -> N
     if name not in packs:
         raise KeyError(f"'{name}' not in registry. Available: {list(packs)}")
 
-    entry = packs[name]
-    url = entry.get("url", "")
-    if not url:
-        raise ValueError(f"No download URL for '{name}' in registry.")
-
     from tiptorch._config import CACHE_PATH, RESOURCE_PACKS_DIR, TEMP_DIR
-    # If the pack-list already exists locally, assume it's installed
+    # If the pack-list already exists locally, assume it's installed (also when the registry has no URL yet, e.g. the one build_registry
+    # writes before the upload)
     installed = RESOURCE_PACKS_DIR / f"{name}.txt"
     if installed.exists() and not overwrite:
         logging.info("'%s' already installed (found %s). Skipping.", name, installed)
         return
+
+    entry = packs[name]
+    url = entry.get("url", "")
+    if not url:
+        raise ValueError(f"No download URL for '{name}' in registry.")
 
     TEMP_DIR.mkdir(parents=True, exist_ok=True)
     RESOURCE_PACKS_DIR.mkdir(parents=True, exist_ok=True)
@@ -245,60 +262,80 @@ def fetch_resource_pack(name: str, registry: dict, overwrite: bool = False) -> N
 
 
 def fetch_all_resource_packs(overwrite: bool = False) -> None:
-    """Download and install every pack listed in the remote registry."""
+    """
+    Download and install every pack of the registry. The registry is the copy downloaded last (fetch_registry), and without overwrite the
+    packs already installed are kept as they are: this installs the missing packs only. sync_resource_packs updates them.
+    """
     registry = fetch_registry()
     for name in registry.get("packs", {}):
         fetch_resource_pack(name, registry, overwrite=overwrite)
 
 
-def sync_resource_packs() -> None:
-    """
-    Ensure local resource packs are in sync with the remote registry.
+# The remote registry is checked at most once per this many hours (sync_resource_packs)
+SYNC_INTERVAL_HOURS = 24
 
-    - On first run: downloads everything.
-    - On subsequent runs: compares remote SHA-256 hashes against the local
-      registry cache; only re-downloads packs whose hashes changed.
-    - If the remote registry is unreachable or ``registry_url`` is not
-      configured, emits a warning and returns silently.
+
+def _read_packs(path: Path) -> dict:
+    """ The 'packs' of a registry file, {} when it is missing or unreadable. """
+    try:
+        return dict(json.loads(path.read_text("utf-8")).get("packs", {}))
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def sync_resource_packs(force: bool = False) -> None:
     """
-    from tiptorch._config import REGISTRY_URL, RESOURCE_PACKS_DIR
+    Keeps the installed resource packs up to date with the remote registry: installs the missing packs and replaces the ones whose archive
+    changed (its SHA-256 in the registry) since they were installed, e.g. a new calibrator. The remote registry is checked at most once per
+    SYNC_INTERVAL_HOURS (force=True: now), or sooner while a pack is missing. When it cannot be reached, the installed packs are used as
+    they are, with a warning.
+
+    The registry the installed packs come from is kept in RESOURCE_PACKS_DIR/registry.json. An installation made before that file existed
+    is taken to come from the registry downloaded last (TEMP_DIR/registry.json), which installed it.
+    """
+    import time
+    import warnings
+    from tiptorch._config import REGISTRY_URL, RESOURCE_PACKS_DIR, TEMP_DIR
     if not REGISTRY_URL:
         return
 
-    try:
-        remote_reg = fetch_registry()
-    except Exception:
-        import warnings
-        warnings.warn("Could not fetch remote resource registry. Using cached data.")
+    RESOURCE_PACKS_DIR.mkdir(parents=True, exist_ok=True)
+    installed_registry = RESOURCE_PACKS_DIR / "registry.json"
+    last_check = RESOURCE_PACKS_DIR / ".last_registry_check"
+
+    is_installed = lambda name: (RESOURCE_PACKS_DIR / f"{name}.txt").exists()
+    installed = _read_packs(installed_registry)
+    if not installed and any(RESOURCE_PACKS_DIR.glob("*.txt")):
+        installed = _read_packs(TEMP_DIR / "registry.json")
+
+    checked_recently = last_check.exists() and time.time() - last_check.stat().st_mtime < SYNC_INTERVAL_HOURS * 3600
+    if checked_recently and installed and all(is_installed(name) for name in installed) and not force:
         return
 
-    # Load previously cached registry (if any) to detect changes
-    local_reg_path = RESOURCE_PACKS_DIR / "registry.json"
-    local_packs: dict = {}
-    if local_reg_path.exists():
+    last_check.touch() # also when the registry cannot be reached: offline, the next imports do not wait for it again
+    try:
+        remote = fetch_registry(refresh=True).get("packs", {})
+    except Exception as e:
+        warnings.warn(f"Could not reach the registry of the TipTorch resource packs ({type(e).__name__}): the installed packs are "
+                      "used without update.")
+        return
+
+    failed = []
+    for name, entry in remote.items():
+        if installed.get(name, {}).get("sha256") == entry.get("sha256") and is_installed(name):
+            continue
         try:
-            local_packs = json.loads(local_reg_path.read_text("utf-8")).get("packs", {})
-        except Exception:
-            pass
+            fetch_resource_pack(name, {"packs": remote}, overwrite=True)
+            installed[name] = entry
+        except Exception as e:
+            failed.append(f"'{name}' ({type(e).__name__}: {e})")
 
-    remote_packs = remote_reg.get("packs", {})
-
-    for name, entry in remote_packs.items():
-        local_entry = local_packs.get(name, {})
-        # Skip if hash matches (already up-to-date)
-        if local_entry.get("sha256") == entry.get("sha256"):
-            installed = RESOURCE_PACKS_DIR / f"{name}.txt"
-            if installed.exists():
-                continue
-
-        try:
-            fetch_resource_pack(name, remote_reg, overwrite=True)
-        except Exception:
-            pass  # silently skip failed packs
-
-    # Cache the remote registry locally for future comparisons
-    RESOURCE_PACKS_DIR.mkdir(parents=True, exist_ok=True)
-    local_reg_path.write_text(json.dumps(remote_reg, indent=2), "utf-8")
+    # Only the packs actually installed are recorded, and with a failure the next import checks again: a failed update is retried there
+    installed_registry.write_text(json.dumps({"version": 1, "packs": installed}, indent=2), "utf-8")
+    if failed:
+        last_check.unlink(missing_ok=True)
+        warnings.warn("Could not install or update the TipTorch resource pack(s) " + ", ".join(failed) + ": they are tried again at "
+                      "the next import. With a pack missing, the instrument files or the calibrator it holds are not available.")
 
 
 #%%

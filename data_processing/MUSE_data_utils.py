@@ -55,7 +55,7 @@ try:
     logging.info('Succesfully connected to ESO datalab')
     
 except ImportError:
-    logging.warning('Elasticsearch packages are not available: cannot read from datalab')
+    logging.info('Elasticsearch packages are not available: cannot read from datalab') # optional, ESO-internal: no warning at every import
     
 except Exception as e:
     logging.warning(f'Cannot connect to datalab: {e}')

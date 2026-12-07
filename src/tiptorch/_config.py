@@ -7,6 +7,7 @@ import torch
 import numpy as np
 from pathlib import Path
 import warnings
+import logging
 import platform
 from importlib import resources as _pkg_resources
 
@@ -143,9 +144,11 @@ try:
         xp = np
 
 except ImportError:
+    # CuPy is optional (conda setup, or the cupy-cuda12 / cupy-cuda13 extras): only a log message, not a warning at every import
     xp = np
     use_cupy = False
-    warnings.warn("CuPy is not installed: data pre-processing uses NumPy on the CPU. PyTorch is not affected and runs on default_device.")
+    logging.getLogger(__name__).info("CuPy is not installed: data pre-processing uses NumPy on the CPU. PyTorch is not affected and runs "
+                                     "on default_device.")
 
 except Exception as e:
     xp = np
@@ -163,7 +166,9 @@ _resources_synced = False
 
 def ensure_resources() -> None:
     """
-    Fetch all remote resource packs if they haven't been fetched yet.
+    Installs the resource packs (instrument files, calibrators) and keeps them up to date with the remote registry, checked at most once a
+    day (sync_resource_packs). With "update_resources": false in project_config.json, only the missing packs are installed and the
+    installed ones are never replaced, e.g. on a machine where the packs are produced.
 
     Called automatically when ``_config`` is imported.
     """
@@ -172,8 +177,11 @@ def ensure_resources() -> None:
         return
     _resources_synced = True
 
-    from tiptorch.managers.resources_manager import fetch_all_resource_packs
-    fetch_all_resource_packs()
+    from tiptorch.managers.resources_manager import fetch_all_resource_packs, sync_resource_packs
+    if project_settings.get("update_resources", True):
+        sync_resource_packs()
+    else:
+        fetch_all_resource_packs()
 
 
 # Trigger resource synchronization on import

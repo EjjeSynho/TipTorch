@@ -18,12 +18,16 @@ def OptimizePSFModel(
     perturb_sigma: float = 1e-2,
     perturb_decay: float = 0.7,
     rng_seed: Optional[int] = None,
+    report:        bool = True,
+    return_result: bool = False,
 ):
     """
     Optimize PSF model parameters:
       1. L-BFGS first (or BFGS directly if forced)
       2. Retry with BFGS when it stops too early with high loss
       3. Returns optimized parameter vector and success flag (True when the optimizer converged by its own criteria)
+    verbose: prints the loss at every iteration. report: prints a note when the fit stops before converging (also with verbose=False).
+    return_result: also returns the optimizer result (fun, nit, status, message) as a third value.
     """
     all_params_init = PSF_model.get_param_names()
     optimizable_params_init = PSF_model.get_optimizable_param_names()
@@ -114,15 +118,15 @@ def OptimizePSFModel(
         # the L-BFGS -> BFGS retry above, not the verdict
         status  = int(result.get('status', 0))
         success = status in (0, 2)
-        if status == 1:
+        if report and status == 1:
             print(f"Note: the fit stopped at max_iter={max_iter} before reaching the tolerance (loss {float(result['fun']):.4g}): "
                   f"more iterations or another repeat may still improve it.")
-        elif not success:
+        elif report and not success:
             print(f"Warning: the fit stopped early: {result.get('message', 'unknown reason')} (loss {float(result['fun']):.4g}).")
 
         _ = PSF_model.inputs_manager.unstack(result.x, include_all=True, update=True)
 
-        return result.x, success
+        return (result.x, success, result) if return_result else (result.x, success)
 
     finally:
         # Restore original optimizable/fixed states.

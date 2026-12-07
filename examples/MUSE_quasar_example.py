@@ -1,10 +1,11 @@
 #%% [markdown]
 # # PSFs and spectra of the sources in a MUSE NFM observation
 #
-# The workflow of `MUSEObservation` on the quasar J0259-0901:
+# The workflow of `MUSEObservation` on a lensed quasar, J0957-2242 here; it applies the same way to any OB whose PSF can be fitted on
+# point sources:
 #
 # 1. load the observation block (OB): reduced cube + one raw exposure. For better accuracy, they must be contemporaneous, but in practice any raw exposure of the OB will do;
-# 2. define the sources: detect them or directly define them, name them, and add the ones the detection misses;
+# 2. define the sources: detect the point sources (or give their positions) and name them;
 # 3. predict the PSF from the AO telemetry and atmospheric params, and fit it on the point sources if this prediction is not that accurate;
 # 4. simulate the field over the sparse and only then over the full MUSE NFM spectrum. This simulation also disentangles the spectra from each other and from the background;
 # 5. take the PSF and the spectrum of every source for the analysis, or export them to FITS.
@@ -14,46 +15,26 @@
 #
 # The PSF prediction comes from the installed NFM calibrator bundle (`~/.tiptorch` / WEIGHTS_FOLDER). You can use `ob.InitSimulation(path_to_bundle)` to change the used bundle (to be tested).
 #%%
-try:
-    ipy = get_ipython()        # NameError if not running under IPython
-    if ipy:
-        ipy.run_line_magic('reload_ext', 'autoreload')
-        ipy.run_line_magic('autoreload', '2')
-except NameError:
-    pass
-
-import sys, os
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-import numpy as np
-import matplotlib.pyplot as plt
 from pathlib import Path
-from matplotlib.colors import LogNorm
-
-from tiptorch._config import default_device as device, project_settings
-from tools.observations import MUSEObservation
+from tiptorch.MUSE import MUSEObservation
 
 #%% [markdown]
 # ## 1. Load the observation
 # The raw exposure provides the AO telemetry for the PSF prediction; with a cube combining several exposures, any raw exposure of the
-# OB will do. The first load writes a cache of the OB metadata next to `cache_path` (it queries the ESO archive for the ambient
-# conditions once); the next loads read it.
+# OB will do. The first load writes a cache of the OB metadata to `cache_path` (it queries the ESO archive for the ambient conditions
+# once, so it needs internet); the next loads read it.
+#
+# The computations run on the device set in `~/.tiptorch/project_config.json` (`"cuda:0"` by default); `MUSEObservation(...,
+# device='cpu')` overrides it.
 
 #%%
-# data_folder = Path(project_settings["MUSE_data_folder"]) / 'quasars/J0259'
-data_folder = Path(project_settings["MUSE_data_folder"]) / 'quasars/J0957'
+# The files of the observation: set the folder and the file names
+data_folder = Path('/path/to/J0957')
+raw_path    = data_folder / 'J0957-2242.645.fits.fz' # one raw exposure of the OB: it carries the AO telemetry
+cube_path   = data_folder / 'J0957_804.fits'         # the reduced cube
+cache_path  = data_folder / 'J0957.pickle'           # the OB metadata cache: written on the first load, read afterwards
 
-# raw_path   = data_folder / "MUSE.2024-12-05T03_15_37.598.fits.fz"
-# cube_path  = data_folder / "J0259-0901_all.fits"
-# cache_path = data_folder / "J0259-0901_all.pickle"
-
-raw_path   = data_folder / 'J0957-2242.645.fits.fz'
-cube_path  = data_folder / 'J0957_804.fits'
-
-# This one is created 
-cache_path = data_folder / 'J0957.pickle'
-
-ob = MUSEObservation(raw_path, cube_path, cache_path, device=device)
+ob = MUSEObservation(raw_path, cube_path, cache_path)
 ob # target, conditions, cube, sources, PSF model and simulation state
 
 #%% [markdown]
@@ -69,15 +50,17 @@ ob # target, conditions, cube, sources, PSF model and simulation state
 # brightness can be compared between all the plots. E.g. `ob.display['sparse']['saturation'] = 1.5`, or `ob.display['scale'] = 'equalize'`
 # for a histogram-equalized brightness. `zoom_in=True` shows only the region of the sources: their bounding box with a margin of half a
 # PSF stamp (`PSF_size / 2`) plus `ob.display['zoom_pad']` pixels.
+#
+# Here the sources are the point sources the detection finds (the images of the quasar), named A, B, ... by decreasing brightness.
 
 #%%
 ob.DetectSources(nsigma=35, threshold='auto')
-ob.NameSources({0: 'A', 1: 'B'}) # the two point sources of the quasar field
+ob.NameSources(dict(zip(ob.sources_table.index, 'ABCDEFGH'))) # the detection sorts the sources by decreasing brightness
 ob.DisplayField(zoom_in=True) # zoom_in: only the region of the sources
 ob.sources_table
 
 #%% [markdown]
-# Other ways to edit the catalog, all followed automatically by the simulation:
+# Other ways to edit the catalog, all followed automatically by the simulation, also after a fit (the fitted PSF is kept):
 # ```python
 # ob.AddSources([[x, y]], names='C', fit=False)  # a source the detection missed; fit=False: simulated, not fitted
 # ob.DeleteSources('B')                          # by name or ID, a list of them works too
@@ -92,9 +75,9 @@ ob.sources_table
 # from the data. The first call builds the PSF model from the calibrator prediction. The sparse simulation (7 spectral bins) is fast and
 # is what the fit uses.
 #
-# The NGS of J0259 is faint, J = 18.2 from the IRLOS flux, while the calibrator was trained on brighter stars (J < 15.5). The jitter of
-# its photon noise, +27 mas here, is added to the predicted one (`ob` shows it); the fit starts closer to the jitter it finds (~32 mas)
-# and reaches a lower loss. `MUSEObservation(..., faint_NGS_jitter=False)` switches it off.
+# If the NGS is fainter than the stars the calibrator was trained on (J > 15.5 at 200 Hz, J > 17.8 at 500 Hz, from the IRLOS flux), the
+# jitter of its photon noise is added to the predicted one; `ob` shows how much. `MUSEObservation(..., faint_NGS_jitter=False)` switches
+# it off.
 
 #%%
 ob.SimulateField()
@@ -106,7 +89,8 @@ ob.DisplaySimulation(plot_profiles=True, zoom_in=True)  # data minus background,
 # - `'astrometry'`: sub-pixel shifts of every source (always recommended),
 # - `'photometry'`: the flux normalization of every source.
 #
-# `repeat=2, max_iter=100` is usually enough. The fit clears the simulated fields, so simulate again afterwards.
+# `repeat=2, max_iter=100` is usually enough. The fit prints one summary line; `verbose=True` shows the loss at every iteration. The
+# fit clears the simulated fields, so simulate again afterwards.
 #
 # With uniform weights, the model halo dips under the data inside the AO control radius r_c = λ / (2 DM pitch) (9 px at 485 nm, 17 px at
 # 928 nm) and rises over it just outside, at the control-radius ring. Two weightings of the fit remove most of it:
@@ -114,30 +98,14 @@ ob.DisplaySimulation(plot_profiles=True, zoom_in=True)  # data minus background,
 # - `λ_weights={928: 0}`: the reddest sparse bin (921-935 nm) is left out. It carries a wide halo the model does not have (instrumental,
 #   still ~1 flux unit above the sky at 45-60 px from the sources, absent at 860 nm), which pulls the whole fit.
 #
-# On J0259, model / data of A at 0.5-1 r_c goes from 0.85-0.89 to 0.93, and at 1-1.5 r_c from 1.22 to 1.09, the cores within 2 %.
-# `loss_weights` re-weights the terms of the loss (see the `FitPSFModel` docstring).
+# `loss_weights` re-weights the terms of the loss. The `FitPSFModel` docstring describes all of them, with their effect on the quasars
+# they were tested on.
 
 #%%
 ob.FitPSFModel(fit=['PSF', 'astrometry', 'photometry'], repeat=2, max_iter=100, AO_weight=4, λ_weights={928: 0})
 ob.SimulateField()
 ob.DisplaySimulation(plot_profiles=True, zoom_in=True)
 ob
-
-#%% [markdown]
-# The residual shows an extended red object about 28 px above A, which the detection missed. It is not a point source, so it is added
-# with `fit=False`: it is simulated with the PSF extrapolated to its position (its spectrum is then disentangled as for a point source),
-# while the fit stays on A and B.
-#
-# Changing the sources after the fit does not lose it: the model is rebuilt on next use with the fitted PSF, the sources that are still
-# there keep their astrometry and photometry, and new ones start from the prediction.
-
-#%%
-ob.AddSources([[179, 190]], names='C', fit=False)
-ob # "the sources changed: the model is rebuilt on next use, keeping the fitted PSF"
-
-#%%
-ob.SimulateField() # rebuilds the model: prints what was kept
-ob.DisplaySimulation(plot_profiles=False, zoom_in=True)
 
 #%% [markdown]
 # ## 4. Full spectrum
@@ -176,30 +144,23 @@ spectra.head()
 # its spectrum). `at=(x, y)` gives the PSF at any position of the field instead of a source.
 
 #%%
-psf_A  = ob.GetPSFs('A')                    # full spectrum, unit sum per slice
-psf_at = ob.GetPSFs(at=(60, 260))           # a corner of the field, ~2.6" from its centre: no source there
-print(psf_A.data.shape, psf_A.origin, psf_A.header['SRCNAME'])
-
-fig, axes = plt.subplots(1, 3, figsize=(15, 4.5))
-axes[0].imshow(psf_A.white, norm=LogNorm(vmin=psf_A.white.max() * 1e-4), origin='lower')
-axes[0].set_title("PSF of A, white light")
-axes[1].imshow(psf_at.white, norm=LogNorm(vmin=psf_at.white.max() * 1e-4), origin='lower')
-axes[1].set_title("PSF at (60, 260)")
-# Fraction of the flux in the brightest pixel along the spectrum: the core sharpens towards the red, and is softer far off-axis
-axes[2].plot(psf_A.wavelengths, psf_A.data.max(axis=(-2, -1)), label='A')
-axes[2].plot(psf_at.wavelengths, psf_at.data.max(axis=(-2, -1)), label='(60, 260)')
-axes[2].set_xlabel('Wavelength [nm]')
-axes[2].set_ylabel('Peak / total flux')
-axes[2].legend()
-axes[2].grid(alpha=0.3)
-plt.tight_layout()
-plt.show()
+psf_A  = ob.GetPSFs('A')            # the PSF of A over the full spectrum, unit sum per slice
+psf_at = ob.GetPSFs(at=(60, 260))   # the PSF at any position of the field (pixels of the cube)
 
 #%% [markdown]
 # ### Export
-# `Export` writes FITS files: the catalog and the spectra (`*_spectra.fits`), one PSF cube per source with the WCS of its stamp
-# (`*_psfs.fits`), and with `model=True` the model field and the background (`*_model.fits`). The primary headers record the cube,
-# the raw exposure, the calibrator bundle and what was fitted.
+# `Export` writes FITS files:
+# - `*_spectra.fits`: the catalog and the spectra;
+# - `*_psfs.fits`: one PSF cube per source (`PSF_<ID>`);
+# - `*_sources.fits`: one cube per source (`SRC_<ID>`), the source as the model puts it in the field: its PSF times its spectrum;
+# - `*_residual.fits`: the data minus the sources and the background (`RESIDUAL`, NaN outside the valid field and at the bad voxels),
+#   and the background (`BACKGROUND`): data = Σ sources + background + residual.
+#
+# The PSF and source cubes are stamps at the place of their source: the pixel `[0, 0]` of a stamp is the pixel (`STAMPX0`, `STAMPY0`)
+# of the cube, and its WCS gives the sky position and wavelength of every voxel. A source goes back into the field with
+# `field[:, y0:y0+n, x0:x0+n] += SRC`. The cubes are compressed (FITS tile compression, read transparently by astropy, DS9, ...), with
+# errors far below the noise: on this OB a source cube takes ~7 MB instead of 60 MB, the residual ~300 MB instead of 1.5 GB;
+# `compress=False` writes them exactly. The primary headers record the cube, the raw exposure, the calibrator bundle and what was fitted.
 
 #%%
 products = ob.Export(data_folder / 'TipTorch_products', spectral='full', normalize='sum')
@@ -207,13 +168,18 @@ products
 
 #%% [markdown]
 # ## Save and restore
-# `SaveState` stores the sources, spectra, PSF model and fit history, but not the cubes: load the OB from the same files, then the state.
+# `SaveState` keeps what reproduces these results in a later session: the settings of the OB, the sources with their spectra and the
+# background, the PSF model with the calibrator prediction and the fit history. The data stay in their files. By default the state goes
+# next to the cache (`J0957_state.pth` here), where `LoadState` finds it.
 
 #%%
-state_path = data_folder / 'TipTorch_products' / (cube_path.stem + '_state.pkl')
-ob.SaveState(state_path)
+ob.SaveState()
+
+#%% [markdown]
+# Load the OB again, in this session or a later one (it tells that a saved state exists), and restore the state. The spectra, the
+# background and the PSF model are the saved ones: `GetSpectra`, `GetPSFs` and `Export` give the same results as before saving.
 
 #%%
-ob = MUSEObservation(raw_path, cube_path, cache_path, device=device)
-ob.LoadState(state_path, device=device)
+ob = MUSEObservation(raw_path, cube_path, cache_path)
+ob.LoadState()
 ob

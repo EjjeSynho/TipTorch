@@ -1,6 +1,7 @@
 #%%
 import sys, os
 import time
+import hashlib
 import warnings
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -89,6 +90,17 @@ DISPLAY_DEFAULTS = {
     'sparse': {'saturation': 1.25, 'contrast': 1.25, 'wb_shift': -0.2, 'mg_shift': 0.075, 'vmin': 0.1, 'noise_sigma': 3.0, 'abs_per_slice': True},
     'full':   {'saturation': 1.25, 'contrast': 1.25, 'wb_shift': -0.3, 'mg_shift': 0.15,  'vmin': 0.1, 'noise_sigma': 3.0, 'abs_per_slice': False},
 }
+
+# Compression of the cubes written by Export(compress=True): FITS tile compression, one tile per slice, RICE_1 with quantization and
+# subtractive dithering (SUBTRACTIVE_DITHER_2: exact zeros and NaNs are kept; a fixed seed: the same data give the same file).
+# Flux cubes (the sources, the model field): a fixed step of EXPORT_FLUX_STEP times the noise of the quiet slices of the cube (the 5th
+# percentile over the slices of the median sqrt(STAT) of the valid field): the errors, at most half a step, stay ~100 times under the
+# noise (on J0957, 1.3 % of the noise of the quietest voxels at most). 8x (source A) to 13x (D) smaller there; the model field, 94 %
+# exact zeros, more. Residual and PSFs: 1/EXPORT_QUANTIZE_LEVEL of the noise estimated by CFITSIO
+# per slice. The residual is 5x smaller with an rms error of 4 % of the noise; a PSF has no noise, its step falls to ~1e-7 of its peak
+# (the precision of float32) and it is 3x smaller. Lossless compression (GZIP_2) gains only 1.3x on these float cubes, and is slow.
+EXPORT_FLUX_STEP      = 0.01
+EXPORT_QUANTIZE_LEVEL = 16.0
 
 
 @dataclass
@@ -227,8 +239,13 @@ class MUSEObservation:
         # The sources (ID, x_peak, y_peak) the PSF model was built for: when they differ from the extracted sources, the model is rebuilt
         self._model_sources = None
         self.fit_history = [] # one entry per FitPSFModel() call since the model was built from the calibrator prediction
+        # The inputs of the PSF model as InitSimulation() set them (the calibrator prediction), before any fit: {name: tensor}, on CPU
+        self.PSF_prediction = None
         # The stamp fraction of the on-axis PSF at the spline nodes: normalizes the stamp PSFs to unit total flux (see _unit_flux_factor)
         self.stamp_fraction_ctrl = None
+
+        if self.verbose and self.state_path is not None and self.state_path.is_file():
+            print(f"A saved state of this OB exists: ob.LoadState() restores it ({self.state_path}).")
 
 
     @property
@@ -419,21 +436,22 @@ class MUSEObservation:
 
 
     # TODO: separete mask for the bad PSF peaks
-    def _zero_bad_voxels(self, mask: torch.Tensor) -> torch.Tensor:
-        """ Sets to zero, in a good-pixel mask of the full cube, the bad voxels found when the cube was loaded (bad_voxel_table) and the
+    def _bad_voxel_indices(self) -> torch.Tensor:
+        """ [N, 3] (wavelength index, y, x) in the full cube of the bad voxels found when the cube was loaded (bad_voxel_table) and of the
             automatically classified hot voxels of FilterHotPixels() (hot_pixel_table). """
         tables = []
         if self.bad_voxel_table is not None and not self.bad_voxel_table.empty:
             tables.append(self.bad_voxel_table)
         if self.hot_pixel_table is not None and not self.hot_pixel_table.empty:
             tables.append(self.hot_pixel_table[self.hot_pixel_table["auto_mask"]])
+        tables = [rows[["wavelength_index", "y", "x"]].to_numpy(dtype=np.int64, copy=True) for rows in tables if not rows.empty]
+        return torch.as_tensor(np.concatenate(tables) if tables else np.zeros((0, 3), dtype=np.int64))
 
-        for rows in tables:
-            if rows.empty:
-                continue
-            indices = torch.as_tensor(rows[["wavelength_index", "y", "x"]].to_numpy(dtype=np.int64, copy=True), device=mask.device)
-            mask[indices[:, 0], indices[:, 1], indices[:, 2]] = 0
 
+    def _zero_bad_voxels(self, mask: torch.Tensor) -> torch.Tensor:
+        """ Sets to zero, in a good-pixel mask of the full cube, the bad voxels (see _bad_voxel_indices). """
+        indices = self._bad_voxel_indices().to(mask.device)
+        mask[indices[:, 0], indices[:, 1], indices[:, 2]] = 0
         return mask
 
 
@@ -1220,11 +1238,12 @@ class MUSEObservation:
     # PSF model
     # ------------------------------------------------------------------------------------------------------------------------------------
     def _load_calibrator(self, path: str | Path | None = None):
-        """ Loads the calibrator bundle 'path'; with None, keeps the calibrator already loaded or loads the installed NFM bundle. """
+        """ Loads the calibrator bundle 'path'; with None, keeps the calibrator already loaded, or loads the one of a restored state
+            (LoadState) or else the installed NFM bundle. """
         if path is None:
             if self.calibrator is not None:
                 return self.calibrator
-            path = WEIGHTS_FOLDER / 'NFM_calibrator/NFM_calibrator_bundle.pth'
+            path = self._calibrator_path if self._calibrator_path is not None else WEIGHTS_FOLDER / 'NFM_calibrator/NFM_calibrator_bundle.pth'
         self.calibrator = load_NFM_calibrator(path, device=self.device) # direct or factor, from the bundle
         self._calibrator_path = Path(path)
         return self.calibrator
@@ -1282,7 +1301,8 @@ class MUSEObservation:
         from the prediction: it discards the fitted parameters. When the sources change, the model is rebuilt automatically and keeps the
         fitted PSF (see _rebuild_PSF_model).
 
-        path_to_calibrator: a calibrator bundle; None reuses the calibrator already loaded, or loads the installed NFM bundle.
+        path_to_calibrator: a calibrator bundle; None reuses the calibrator already loaded, or the one of a restored state (LoadState),
+        or else loads the installed NFM bundle. The prediction is kept in PSF_prediction.
         """
         self._ensure_sources()
         self.NGS_jitter = 0.0 # set by _apply_faint_NGS_jitter for the physical model
@@ -1362,6 +1382,8 @@ class MUSEObservation:
             raise ValueError(f"Invalid model type: {self.model_type}. Supported types are: 'TipTorch', 'PSFAO', 'Moffat', 'Gaussian'.")
 
         self._update_flux_norm() # Update the flux normalization factor based on the initial guess for the PSF shape
+        # The starting point of the fits, kept by SaveState
+        self.PSF_prediction = self._tree_to(self.PSF_model.inputs_manager.to_dict(), 'cpu')
 
         self._model_sources = self._source_geometry(self.sources.table)
         self.fit_history = []
@@ -2233,7 +2255,8 @@ class MUSEObservation:
 
 
     # TODO: provide sources selection from outside
-    def FitPSFModel(self, fit=['PSF', 'astrometry', 'photometry'], repeat=2, max_iter=200, loss_weights=None, λ_weights=None, AO_weight=1.0) -> None:
+    def FitPSFModel(self, fit=['PSF', 'astrometry', 'photometry'], repeat=2, max_iter=200, loss_weights=None, λ_weights=None, AO_weight=1.0,
+                    verbose=False) -> None:
         """
         Fits the PSF model to the sources with a weight > 0 in sources_table, starting from the current parameters (the calibrator
         prediction, or an earlier fit). fit: any of 'PSF' (shape), 'astrometry' (sub-pixel shifts), 'photometry' (per-source fluxes).
@@ -2263,6 +2286,9 @@ class MUSEObservation:
         1-1.5 r_c from 1.22 to 1.09 (J0259 A) and 1.15 to 1.01 (J0144); the cores within 2 %. AO_weight alone fills the dip but leaves the
         shoulder; leaving out 928 nm alone flattens the shoulder but not the dip.
         Recorded in fit_history and in the exported headers (FITLOSS).
+
+        verbose: prints the loss at every iteration of every repeat. By default the fit prints one summary line at the end (the loss
+        before and after, the iterations, the time), and a note when the last repeat stopped before converging.
         """
         fit = [fit] if isinstance(fit, str) else list(fit)
         unknown = set(fit) - {'PSF', 'astrometry', 'photometry'}
@@ -2283,22 +2309,42 @@ class MUSEObservation:
         
         fit_subset = weights_.subset  # pre-built once, reused every iteration
         
-        run_fn  = lambda x: self.simulate_sparse(x, fit_subset)[0] # inference function used by the optimizer
-        loss_fn = lambda x: self.loss(x, self.cube_sparse, run_fn, weights_) # composite loss function to minimize
-        
+        run_fn = lambda x: self.simulate_sparse(x, fit_subset)[0] # inference function used by the optimizer
+        loss_start = [] # the loss at the starting parameters: the first evaluation of the optimizer
+
+        def loss_fn(x): # composite loss function to minimize
+            loss = self.loss(x, self.cube_sparse, run_fn, weights_)
+            if not loss_start:
+                loss_start.append(loss.item())
+            return loss
+
+        t_start, iterations = time.time(), 0
         for _ in range(repeat):
             self._update_flux_norm()
-            x_params, _ = OptimizePSFModel(
+            x_params, _, result = OptimizePSFModel(
                 self.PSF_model,
                 loss_fn,
                 x_initial  = x_params.clone() if x_params is not None else None,
                 max_iter   = max_iter,
                 n_attempts = 1,
-                verbose    = True,
+                verbose    = verbose,
                 force_bfgs = True,
-                include_params = optimizables_
+                include_params = optimizables_,
+                report        = False, # the status of the last repeat is reported below
+                return_result = True,
             )
+            iterations += int(result['nit'])
         # NOTE: Intrinsic values inside PSF_model.inputs manager are updated automatically on every function call
+
+        N_fitted = int((self.sources.table['weight'] > 1e-6).sum())
+        print(f"Fitted {', '.join(fit)} on {N_fitted} source{'s' if N_fitted > 1 else ''}: loss {loss_start[0]:.4g} → {float(result['fun']):.4g}, "
+              f"{iterations} iterations, {time.time() - t_start:.1f} s.")
+        status = int(result.get('status', 0))
+        if status == 1:
+            print(f"Note: the last repeat stopped at max_iter={max_iter} before reaching the tolerance: more iterations or another repeat "
+                  f"may still improve the fit.")
+        elif status not in (0, 2):
+            print(f"Warning: the fit stopped early: {result.get('message', 'unknown reason')}.")
 
         # The unit-flux normalization of the disentangling follows the fitted PSF shape (F_norm_λ is left as fitted with)
         self.stamp_fraction_ctrl = self._flux_normalization_terms()['stamp_fraction']
@@ -2631,6 +2677,8 @@ class MUSEObservation:
                     pass
         header['STAMPX0'] = (int(origin[0]), 'x of stamp pixel [0,0] in the cube, 0-based')
         header['STAMPY0'] = (int(origin[1]), 'y of stamp pixel [0,0] in the cube, 0-based')
+        header['LTV1']    = (-int(origin[0]), 'physical (cube) pixel = stamp pixel - LTV1')
+        header['LTV2']    = (-int(origin[1]), 'physical (cube) pixel = stamp pixel - LTV2')
         header['PSFNORM'] = (str(normalize), 'sum|peak|total: unit per slice; flux: source')
         header['SPECTRAL'] = ('full' if full else 'sparse', 'wavelength sampling')
         if full and λ_stride is not None:
@@ -2687,15 +2735,6 @@ class MUSEObservation:
         λ_batch_size = self.λ_batch_size if λ_batch_size is None else λ_batch_size
         λ_stride = self._resolve_λ_stride(λ_stride)
 
-        def _normalized(PSFs: torch.Tensor) -> torch.Tensor:
-            if normalize == 'total':
-                return PSFs * self._unit_flux_factor(full).cpu().view(-1, 1, 1)
-            if normalize == 'sum':
-                return PSFs / PSFs.sum(dim=(-2, -1), keepdim=True)
-            if normalize == 'peak':
-                return PSFs / PSFs.amax(dim=(-2, -1), keepdim=True)
-            return PSFs
-
         # ---- PSFs at field positions
         if at is not None:
             if normalize == 'flux':
@@ -2707,7 +2746,7 @@ class MUSEObservation:
                                                        verbose=verbose, λ_stride=λ_stride)
                 origin = (int(round(x)) - N // 2, int(round(y)) - N // 2)
                 cubes.append(PSFCube(
-                    data        = _normalized(PSF.detach().cpu().float()).numpy(),
+                    data        = self._normalize_PSFs(PSF.detach().cpu().float(), full, normalize).numpy(),
                     wavelengths = λ,
                     origin      = origin,
                     normalize   = normalize,
@@ -2718,29 +2757,46 @@ class MUSEObservation:
         # ---- PSFs of sources
         ids = self._resolve_ids(src)
         positions = self._positions(ids)
+        PSFs  = self._source_PSFs(positions, full, λ_batch_size, verbose, λ_stride)
+        cubes = self._PSF_cubes(ids, positions, self._normalize_PSFs(PSFs, full, normalize, positions), full, normalize, λ_stride)
+        return cubes[ids[0]] if self._is_single(src) else cubes
 
+
+    def _source_PSFs(self, positions: list[int], full: bool, λ_batch_size: int, verbose: bool, λ_stride: int) -> torch.Tensor:
+        """ The raw PSFs [N, N_λ, N_pix, N_pix] (CPU) of the extracted sources at 'positions', with their fitted sub-pixel shifts. """
         with torch.no_grad():
             if full:
                 PSFs, _ = self._simulate_spectral_range(src_ids=positions, λ_batch_size=λ_batch_size, sequential=True, verbose=verbose,
                                                         force_cpu=True, λ_stride=λ_stride)
             else:
                 PSFs = self.PSF_model(src_ids=positions).detach() # the sparse wavelengths of the fit
+        return PSFs.cpu().float()
 
-            PSFs = PSFs.cpu().float()
 
-            if normalize == 'flux':
-                # The same scaling as simulate_sparse / simulate_full: the source's flux normalization times its rendering spectrum
-                λ_normed = self.PSF_model.λ_full_normed if full else self.PSF_model.λ_sim_normed
-                crop     = self.PSF_model.evaluate_splines(self.PSF_model.inputs_manager['F_norm_λ_ctrl'], λ_normed).cpu()
-                F_norm   = self.PSF_model.inputs_manager['F_norm'][positions].view(-1, 1).cpu()
-                spectra  = (self.sources.spectra_full if full else self.sources.spectra_sparse)[positions].cpu()
-                PSFs     = PSFs * (F_norm * crop * spectra).view(len(positions), -1, 1, 1)
-                if not self._disentangled['full' if full else 'sparse']:
-                    warnings.warn("normalize='flux' scales the PSFs with spectra that are not disentangled with the current model: "
-                                  f"run SimulateField(full_spectrum={full}) first for the final products.")
-            else:
-                PSFs = _normalized(PSFs)
+    def _normalize_PSFs(self, PSFs: torch.Tensor, full: bool, normalize: str | None, positions: list[int] | None = None) -> torch.Tensor:
+        """ Raw PSFs [..., N_λ, N_pix, N_pix] normalized as GetPSFs(normalize=...); 'flux' needs the positions of their sources. """
+        if normalize == 'flux':
+            # The same scaling as simulate_sparse / simulate_full: the source's flux normalization times its rendering spectrum
+            λ_normed = self.PSF_model.λ_full_normed if full else self.PSF_model.λ_sim_normed
+            crop     = self.PSF_model.evaluate_splines(self.PSF_model.inputs_manager['F_norm_λ_ctrl'], λ_normed).cpu()
+            F_norm   = self.PSF_model.inputs_manager['F_norm'][positions].view(-1, 1).cpu()
+            spectra  = (self.sources.spectra_full if full else self.sources.spectra_sparse)[positions].detach().cpu()
+            if not self._disentangled['full' if full else 'sparse']:
+                warnings.warn("normalize='flux' scales the PSFs with spectra that are not disentangled with the current model: "
+                              f"run SimulateField(full_spectrum={full}) first for the final products.")
+            return PSFs * (F_norm * crop * spectra).detach().view(len(positions), -1, 1, 1)
+        if normalize == 'total':
+            return PSFs * self._unit_flux_factor(full).detach().cpu().view(-1, 1, 1)
+        if normalize == 'sum':
+            return PSFs / PSFs.sum(dim=(-2, -1), keepdim=True)
+        if normalize == 'peak':
+            return PSFs / PSFs.amax(dim=(-2, -1), keepdim=True)
+        return PSFs
 
+
+    def _PSF_cubes(self, ids: list, positions: list[int], PSFs: torch.Tensor, full: bool, normalize, λ_stride: int) -> dict:
+        """ {ID: PSFCube} of normalized source PSFs [N, N_λ, N_pix, N_pix], each with its place in the cube (origin, WCS). """
+        λ = np.asarray(self.λ_full if full else self.λ_sparse, dtype=float).ravel()
         cubes = {}
         for i, (ID, pos) in enumerate(zip(ids, positions)):
             (y0, _), (x0, _) = self.sources.slices_global[pos]
@@ -2758,7 +2814,7 @@ class MUSEObservation:
             )
             if normalize == 'flux':
                 cubes[ID].header['BUNIT'] = self.flux_unit
-        return cubes[ids[0]] if self._is_single(src) else cubes
+        return cubes
 
 
     @property
@@ -2772,8 +2828,8 @@ class MUSEObservation:
         ('log': from the floor vmin to 0.85 of the brightest pixel of the field). 'zoom_pad': the padding [px] of zoom_in, see
         _sources_ROI.
         Edit in place, e.g. ob.display['scale'] = 'equalize' or ob.display['sparse']['saturation'] = 1.5: the mapping follows.
-        ResetDisplay() restores the defaults. Untouched settings follow DISPLAY_DEFAULTS when they change (autoreload). Not saved by
-        SaveState.
+        ResetDisplay() restores the defaults. Untouched settings follow DISPLAY_DEFAULTS when they change (autoreload). Saved by
+        SaveState when edited.
         """
         current, base = getattr(self, '_display', None), getattr(self, '_display_base', None)
         # Created lazily; refreshed for an OB whose settings predate the record of their defaults, or whose settings are the untouched
@@ -3454,13 +3510,9 @@ class MUSEObservation:
         of all the sources (see _sources_ROI).
         """
         self._ensure_model()
-        if (self.simulated_full if full_spectrum else self.simulated_sparse) is None:
-            print(f"No {'full' if full_spectrum else 'sparse'}-spectrum simulation yet, simulating now...")
-            self.SimulateField(full_spectrum=full_spectrum)
-
         regime = 'full' if full_spectrum else 'sparse'
         data_  = self.cube_full if full_spectrum else self.cube_sparse
-        model_ = self.simulated_full if full_spectrum else self.simulated_sparse
+        model_ = self._simulated(full_spectrum)
         mask_  = self.valid_mask
 
         if focus_on_src is not None:
@@ -3509,105 +3561,277 @@ class MUSEObservation:
         return deepcopy(obj)
 
 
-    def SaveState(self, output_path, **metadata):
-        """
-        Save the fitted/extracted state of this observation block (OB) to a single file.
+    # ------------------------------------------------------------------------------------------------------------------------------------
+    # State of the OB: saved and restored between sessions
+    # ------------------------------------------------------------------------------------------------------------------------------------
+    STATE_FORMAT = 6 # 6: settings, backgrounds and calibrator prediction stored; the source images are extracted again from the cube
 
-        This does NOT store raw_path/cube_path/cache_path, nor any data cubes - by design.
-        The intended usage is: construct a fresh MUSEObservation from the original MUSE FITS
-        files (which re-derives cube_full/cube_sparse/model_config/... cheaply via the normal
-        on-disk cache), then call LoadState() on it to restore everything below on top of that:
+    @property
+    def state_path(self) -> Optional[Path]:
+        """ Where SaveState() writes the state of the OB and LoadState() reads it by default: next to the OB cache (cache_path), as
+            <cache name>_state.pth. None without a cache path. """
+        if self.cache_path is None:
+            return None
+        cache = Path(self.cache_path)
+        return cache.with_name(cache.stem + '_state.pth')
 
-        - Detected/extracted sources: table, per-source images, ROI slices, and every spectrum
-          variant ('spectra_sparse/full' initial guesses and, once disentangled,
-          'spectra_sparse/full_true', 'spectra_res_sparse/full') - always fully preserved.
-        - The PSF model's own state ('PSF_model.save()'), re-using its (de)serialization -
-          this includes the fitted 'inputs_manager' parameters and its own config snapshot
-          (which is restored verbatim by LoadState(), superseding the fresh model_config).
-        - The calibrator's checkpoint path (its network weights are not duplicated here).
-        - The sparse hot-pixel candidate table produced by FilterHotPixels().
 
-        Parameters
-        ----------
-        output_path : str or Path - destination file (.pth)
-        **metadata  : arbitrary extra key/value pairs stored under state['metadata'], e.g. for
-                      provenance tracking
+    @staticmethod
+    def _sha256(path) -> Optional[str]:
+        try:
+            return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        except OSError:
+            return None
 
-        Returns
-        -------
-        Path - the path the state was saved to
-        """
-        self._ensure_sources()
 
-        state = {
-            'format_version':     5, # 5: the true spectra are total fluxes (unit-flux PSFs in the disentangling)
+    @staticmethod
+    def _tiptorch_version() -> str:
+        try:
+            from tiptorch import __version__
+            return str(__version__)
+        except Exception:
+            return 'unknown'
+
+
+    def _settings(self) -> dict:
+        """ The settings of the OB: SaveState stores them, LoadState restores them (see _apply_settings). """
+        display = self.__dict__.get('_display')
+        return {
             'PSF_size':           self.PSF_size,
+            'model_type':         self.model_type,
+            'bad_voxels':         deepcopy(self.bad_voxel_params), # None: no detection
+            'λ_stride':           self.λ_stride,
+            'λ_batch_size':       self.λ_batch_size,
+            'faint_NGS_jitter':   self.faint_NGS_jitter,
+            'max_nan_fraction':   self.max_nan_fraction,
             'flux_core_radius':   self.flux_core_radius,
             'suppress_bump_flag': self.suppress_bump_flag,
             'suppress_LO_flag':   self.suppress_LO_flag,
-            'is_disentangled':    self.is_disentangled,
-            'disentangled':       dict(self._disentangled),
-            'λ_stride_spectra':   self._λ_stride_spectra,
-            'NGS_jitter':         float(self.NGS_jitter),
-            'next_source_id':     self._next_source_id,
-            'model_sources':      deepcopy(self._model_sources),
-            'fit_history':        deepcopy(self.fit_history),
-            'stamp_fraction_ctrl': self._tree_to(self.stamp_fraction_ctrl, 'cpu'),
-            'bg_prior':           self._tree_to(self.bg_prior, 'cpu'),
-            'hot_pixel_table':    deepcopy(self.hot_pixel_table),
+            # Only when edited: untouched settings follow the defaults of the TipTorch version that loads the state
+            'display': deepcopy(display) if display is not None and display != self.__dict__.get('_display_base') else None,
+        }
 
-            # Sources & spectra - always fully preserved, re-using SourcesData's own (de)serialization
-            'sources_table': deepcopy(self.sources_table),
-            'sources': self.sources.save(),
 
-            # PSF model state (fitted parameters + its own config snapshot), re-using its own (de)serialization
-            'PSF_model': self.PSF_model.save(cpu=True) if self.PSF_model is not None else None,
+    def _apply_settings(self, settings: dict) -> None:
+        """ Restores the settings of a state. bad_voxels act when the cube is loaded: they are compared, not applied. """
+        as_argument = lambda params: False if params is None else (True if params == {} else params)
+        saved_bad_voxels = settings.get('bad_voxels', self.bad_voxel_params)
+        if saved_bad_voxels != self.bad_voxel_params:
+            warnings.warn(f"The state was saved with bad_voxels={as_argument(saved_bad_voxels)!r}, this OB is loaded with "
+                          f"bad_voxels={as_argument(self.bad_voxel_params)!r}: the bad voxels found in the cube differ, and so may the "
+                          f"results. To reproduce them, load the OB with MUSEObservation(..., bad_voxels={as_argument(saved_bad_voxels)!r}).")
 
-            # Calibrator restored from its own checkpoint bundle rather than duplicating its weights here
-            'calibrator_path': str(self.calibrator.checkpoint_path) if self.calibrator is not None else None,
+        self.PSF_size           = settings.get('PSF_size', self.PSF_size)
+        self.model_type         = settings.get('model_type', self.model_type)
+        self.λ_stride           = settings.get('λ_stride', self.λ_stride)
+        self.λ_batch_size       = settings.get('λ_batch_size', self.λ_batch_size)
+        self.faint_NGS_jitter   = settings.get('faint_NGS_jitter', self.faint_NGS_jitter)
+        self.max_nan_fraction   = settings.get('max_nan_fraction', self.max_nan_fraction)
+        self.flux_core_radius   = settings.get('flux_core_radius', self.flux_core_radius)
+        self.N_core_pixels      = (self.flux_core_radius * 2 + 1) ** 2
+        self.suppress_bump_flag = settings.get('suppress_bump_flag', self.suppress_bump_flag)
+        self.suppress_LO_flag   = settings.get('suppress_LO_flag', self.suppress_LO_flag)
+        self.model_config['sensor_science']['FieldOfView'] = self.PSF_size
+        if settings.get('display') is not None:
+            self._display, self._display_base = deepcopy(settings['display']), deepcopy(DISPLAY_DEFAULTS)
+            self.__dict__.pop('_display_mappings', None)
 
+
+    def SaveState(self, path=None, **metadata) -> Path:
+        """
+        Saves what reproduces the results of this OB in a later session, restored by LoadState():
+
+        - the settings of the OB: PSF_size, model_type, bad_voxels, λ_stride, faint_NGS_jitter, max_nan_fraction, display, ...;
+        - the sources: the catalog (IDs, names, positions, weights), the hot pixels found by DetectSources() and the spectra, disentangled
+          or initial, with the background per wavelength solved with them (and bg_prior);
+        - the PSF model: its parameters (calibrator prediction and fits), the calibrator prediction alone (PSF_prediction), the fit
+          history, the faint-NGS jitter and the calibrator bundle it was built with (path and checksum, not its weights).
+
+        The data are not stored: the cubes stay in their files, and what is derived from them (the images of the sources, the bad voxels,
+        the QC mask) is extracted again by LoadState(). Neither are the simulated fields: they are rendered again from the spectra when
+        needed.
+
+        path: the file to write, state_path by default: next to the OB cache, <cache name>_state.pth, where LoadState() looks for it.
+        **metadata: anything to keep with the state (notes, ...), stored under state['metadata'].
+
+        Returns the path of the state.
+        """
+        path = Path(path) if path is not None else self.state_path
+        if path is None:
+            raise ValueError("This OB has no cache_path to save the state next to: give the path of the state.")
+        self._ensure_sources()
+        cpu = lambda value: self._tree_to(value, 'cpu')
+        name = lambda file: Path(file).name if file is not None else None
+
+        model = None
+        if self.PSF_model is not None:
+            model = {
+                'class':               type(self.PSF_model).__name__,
+                'PSF_model':           self.PSF_model.save(cpu=True), # its parameters and the config it was built with
+                'sources':             deepcopy(self._model_sources), # the sources it was built for
+                'prediction':          cpu(self.PSF_prediction),
+                'fit_history':         deepcopy(self.fit_history),
+                'NGS_jitter':          float(self.NGS_jitter),
+                'stamp_fraction_ctrl': cpu(self.stamp_fraction_ctrl),
+                'calibrator':          None if self._calibrator_path is None else
+                                       {'path': str(self._calibrator_path), 'sha256': self._sha256(self._calibrator_path)},
+            }
+
+        state = {
+            'format_version': self.STATE_FORMAT,
+            'saved':          datetime.now().isoformat(timespec='seconds'),
+            'tiptorch':       self._tiptorch_version(),
+            'files':          {'raw': name(self.raw_path), 'cube': name(self.cube_path), 'cache': name(self.cache_path)},
+            'settings':       self._settings(),
+            'sources': {
+                'catalog':             deepcopy(self.sources_table),
+                'next_source_id':      self._next_source_id,
+                'hot_pixel_table':     deepcopy(self.hot_pixel_table),
+                # The spectra the sources are rendered with ('spectra_*') and the disentangled total fluxes ('spectra_*_true')
+                'spectra_sparse':      cpu(self.sources.spectra_sparse),
+                'spectra_full':        cpu(self.sources.spectra_full),
+                'spectra_sparse_true': cpu(self.sources.spectra_sparse_true),
+                'spectra_full_true':   cpu(self.sources.spectra_full_true),
+            },
+            'spectra': {
+                'disentangled':      dict(self._disentangled), # with the current PSF model and sources, per spectral regime
+                'λ_stride':          self._λ_stride_spectra,   # of the PSFs the full spectra were disentangled with
+                'background_sparse': cpu(self.background_sparse),
+                'background_full':   cpu(self.background_full),
+                'bg_prior':          cpu(self.bg_prior),
+            },
+            'model':    model,
             'metadata': metadata,
         }
 
-        output_path = Path(output_path)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(state, output_path)
-        print(f"OB state saved -> {output_path}")
-        return output_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(state, path)
+        if self.verbose:
+            print(f"OB state saved -> {path}")
+        return path
 
 
-    def LoadState(self, path, device=None) -> "MUSEObservation":
+    def LoadState(self, path=None, device=None) -> "MUSEObservation":
         """
-        Restore a state saved by SaveState() onto this already-initialized MUSEObservation.
+        Restores a state saved by SaveState() onto this OB, loaded from the same files:
 
-        Usage: first construct the OB normally from the original MUSE FITS files (this loads
-        cube_full/cube_sparse/model_config/... via the normal on-disk cache), then call
-        'ob.LoadState(path)' to restore the fitted/extracted state on top of it:
+            ob = MUSEObservation(raw_path, cube_path, cache_path)
+            ob.LoadState()  # from state_path, next to the cache; or ob.LoadState(path)
 
-            ob = MUSEObservation(raw_path, cube_path, cache_path, device=device)
-            ob.LoadState(path, device=device)
+        The settings of the state replace those given to the constructor, except bad_voxels, which act when the cube is loaded (a warning
+        tells when they differ). The sources are extracted again from the cube with the saved catalog; their spectra, the background and
+        the PSF model come back as they were saved, so that GetSpectra, GetPSFs and Export give the results of the session that saved them.
+        The simulated fields are rendered again from the spectra on first use (DisplaySimulation, Export(model=True)). The calibrator
+        bundle is loaded only if needed (InitSimulation, FineTuneCalibrator, a model built for new sources); a warning tells when it
+        changed since the state was saved.
 
-        Detected/extracted sources and every spectrum variant are always restored exactly as
-        saved, never recomputed. The PSF model (including all fitted parameters) is restored
-        via 'PSFModelNFM.load()' - its own saved config snapshot supersedes 'self.model_config'
-        so that any mutations made by InitSimulation() (sources coordinates, NumberSources,
-        sparse Wavelength, ...) are brought back exactly as they were at save time. The
-        calibrator is reconstructed from its own checkpoint file (its path is stored, not its
-        network weights). 'mask_full' is not stored - it's cheaply recomputed from the (already
-        loaded) cube_full and the restored sources, the same way ExtractSources() computes it.
-
-        Parameters
-        ----------
-        path   : str or Path - file produced by SaveState()
-        device : torch.device | str | None - device override; defaults to this OB's device
-
-        Returns
-        -------
-        MUSEObservation - self, for chaining
+        path: the state file, state_path by default. device: where the restored tensors go, the OB's device by default.
+        Returns the OB.
         """
-        state = torch.load(path, map_location='cpu', weights_only=False)
+        path = Path(path) if path is not None else self.state_path
+        if path is None or not path.is_file():
+            raise FileNotFoundError(f"No saved state at {path}: save one with ob.SaveState() first.")
+        state  = torch.load(path, map_location='cpu', weights_only=False)
         device = torch.device(device) if device is not None else torch.device(self.device)
+        if state.get('format_version', 0) < 6:
+            return self._load_state_v5(state, device)
 
+        files   = state.get('files', {})
+        current = {'raw': self.raw_path, 'cube': self.cube_path}
+        differ  = [f"{kind} file {files[kind]} (this OB: {Path(current[kind]).name})" for kind in ('cube', 'raw')
+                   if files.get(kind) and current[kind] is not None and files[kind] != Path(current[kind]).name]
+        if differ:
+            warnings.warn(f"The state {path.name} was saved for another observation: {'; '.join(differ)}.")
+
+        self._apply_settings(state['settings'])
+
+        # The sources: extracted again from the cube with the saved catalog (their images and the QC mask), then the saved spectra
+        sources = state['sources']
+        self.sources, self.PSF_model, self.mask_full = None, None, None
+        self.hot_pixel_table = deepcopy(sources['hot_pixel_table'])
+        self.sources_table   = deepcopy(sources['catalog'])
+        self.ExtractSources(verbose=False)
+        if self.sources_table.index.tolist() != sources['catalog'].index.tolist():
+            lost = sorted(set(sources['catalog'].index) - set(self.sources_table.index))
+            raise ValueError(f"The sources {lost} of the state {path.name} could not be extracted from this cube: is it the cube the state "
+                             f"was saved for?")
+        self.sources_table   = deepcopy(sources['catalog']) # as saved, names and weights included
+        self._next_source_id = sources['next_source_id']
+        for name in ('spectra_sparse', 'spectra_sparse_true', 'spectra_full', 'spectra_full_true'):
+            if sources[name] is not None: # the full spectra stay on CPU, as in the rest of the pipeline
+                setattr(self.sources, name, self._tree_to(sources[name], 'cpu' if 'full' in name else device))
+
+        # The PSF model
+        model = state['model']
+        self.PSF_model, self.calibrator, self._calibrator_path = None, None, None
+        self._model_sources, self.fit_history, self.PSF_prediction = None, [], None
+        self.NGS_jitter, self.stamp_fraction_ctrl = 0.0, None
+        if model is not None:
+            if model['class'] == 'MoffatPSFModelNFM':
+                self.PSF_model = MoffatPSFModelNFM.load(model['PSF_model'], device=device)
+            else:
+                self.PSF_model = PSFModelNFM.load(model['PSF_model'], device=device, config=self.model_config)
+                if model['PSF_model'].get('config') is not None: # with what InitSimulation set: the sources, the sparse wavelengths, ...
+                    self.model_config = self._tree_to(model['PSF_model']['config'], device)
+            self.model_config['sensor_science']['FieldOfView'] = self.PSF_size
+            self._model_sources      = deepcopy(model['sources'])
+            self.fit_history         = deepcopy(model['fit_history'])
+            self.PSF_prediction      = self._tree_to(model['prediction'], 'cpu')
+            self.NGS_jitter          = model['NGS_jitter'] # the parameters of the model include it
+            self.stamp_fraction_ctrl = self._tree_to(model['stamp_fraction_ctrl'], device)
+            if model['calibrator'] is not None:
+                self._calibrator_path = self._find_calibrator(model['calibrator'])
+
+        # The spectra and the background, as disentangled
+        spectra = state['spectra']
+        self._disentangled     = dict(spectra['disentangled'])
+        self._λ_stride_spectra = spectra['λ_stride']
+        self.background_sparse = self._tree_to(spectra['background_sparse'], device)
+        self.background_full   = self._tree_to(spectra['background_full'], 'cpu')
+        self.bg_prior          = self._tree_to(spectra['bg_prior'], device)
+        self.simulated_sparse, self.simulated_full = None, None # rendered again from the spectra on first use (_simulated)
+
+        if self.verbose:
+            print(f"OB state restored <- {path} (saved {state.get('saved', '?')})")
+        return self
+
+
+    def _find_calibrator(self, record: dict) -> Optional[Path]:
+        """ The calibrator bundle of a state: its saved path, else the bundle of the same name in the installed resources (another
+            machine or cache folder). Warns when it is missing or has changed. """
+        saved = Path(record['path'])
+        path  = next((p for p in (saved, WEIGHTS_FOLDER / saved.parent.name / saved.name) if p.is_file()), None)
+        if path is None:
+            warnings.warn(f"The calibrator bundle of this state is not found ({saved}). The restored PSF model does not need it; "
+                          f"InitSimulation() and a model built for new sources use the installed bundle instead.")
+        elif record.get('sha256') and self._sha256(path) != record['sha256']:
+            warnings.warn(f"The calibrator bundle {path.name} has changed since this state was saved (updated resources?). The restored PSF "
+                          f"model does not need it, but InitSimulation() would start from the prediction of the new bundle; the one of the "
+                          f"state is in ob.PSF_prediction.")
+        return path
+
+
+    def _simulated(self, full: bool) -> torch.Tensor:
+        """
+        The simulated field of a spectral regime, without background. When there is none (after LoadState), it is rendered from the
+        disentangled spectra if they are up to date (the field SimulateField made with them); otherwise SimulateField simulates the
+        field and disentangles the spectra.
+        """
+        simulated = self.simulated_full if full else self.simulated_sparse
+        if simulated is None:
+            regime = 'full' if full else 'sparse'
+            if self._disentangled[regime]:
+                self.SimulateField(full_spectrum=full, disentangle_spectra=False, λ_stride=self._λ_stride_spectra if full else None)
+            else:
+                if self.verbose:
+                    print(f"No {regime}-spectrum simulation yet, simulating now...")
+                self.SimulateField(full_spectrum=full)
+            simulated = self.simulated_full if full else self.simulated_sparse
+        return simulated
+
+
+    def _load_state_v5(self, state: dict, device: torch.device) -> "MUSEObservation":
+        """ Restores a state of the formats up to 5 (saved before the settings and the backgrounds were stored). """
         self.PSF_size = state.get('PSF_size', self.PSF_size)
         self.flux_core_radius = state.get('flux_core_radius', self.flux_core_radius)
         self.N_core_pixels = (self.flux_core_radius * 2 + 1) ** 2
@@ -3643,13 +3867,10 @@ class MUSEObservation:
             self.mask_full = None
             warnings.warn(f"Could not recompute mask_full after loading OB state: {e}")
 
-        # Restore the calibrator from its own checkpoint bundle (weights not duplicated in the OB state)
+        # The calibrator bundle, loaded when needed
         self.calibrator, self._calibrator_path = None, None
         if state.get('calibrator_path') is not None:
-            try:
-                self._load_calibrator(state['calibrator_path'])
-            except Exception as e:
-                warnings.warn(f"Could not reload calibrator from '{state['calibrator_path']}': {e}")
+            self._calibrator_path = self._find_calibrator({'path': state['calibrator_path']})
 
         # Which sources the model was built for, whether it was fitted and whether the spectra are disentangled with it
         self._model_sources = state.get('model_sources')
@@ -3658,9 +3879,9 @@ class MUSEObservation:
         self.fit_history = state.get('fit_history')
         if self.fit_history is None: # older states do not say whether the model was fitted
             self.fit_history = [{'fit': ['unknown (older state)'], 'repeat': None, 'max_iter': None, 'time': None}] if self.PSF_model is not None else []
-        self._disentangled = dict(state.get('disentangled', {'sparse': state.get('is_disentangled', False), 'full': state.get('is_disentangled', False)}))
+        self.PSF_prediction = None
         # Provenance of the full spectra; older states were all disentangled with every slice simulated. The λ_stride setting itself
-        # is not part of the state: it stays the one of this OB
+        # is not part of these states: it stays the one of this OB
         self._λ_stride_spectra = state.get('λ_stride_spectra', 1 if self.sources.spectra_full_true is not None else None)
         self.NGS_jitter = state.get('NGS_jitter', 0.0) # the PSF model of the state already includes it
         self.simulated_sparse, self.simulated_full = None, None
@@ -3668,12 +3889,14 @@ class MUSEObservation:
         self.stamp_fraction_ctrl = self._tree_to(state.get('stamp_fraction_ctrl'), device)
         if self.stamp_fraction_ctrl is None and self.PSF_model is not None:
             self.stamp_fraction_ctrl = self._flux_normalization_terms()['stamp_fraction'] # F_norm_λ is kept as the state was fitted with
-        if state.get('format_version', 0) < 5 and self.is_disentangled:
-            # The true spectra of older states are the fluxes inside the PSF stamp (divided by F), not the total fluxes
-            self._disentangled = {'sparse': False, 'full': False}
-            warnings.warn("This state was saved before the true spectra became total fluxes (they held the flux inside the PSF stamp): "
-                          "run SimulateField() again to disentangle them with the current convention.")
 
+        # These states have no background: the spectra are kept, marked as to be disentangled again (SimulateField solves both)
+        was_disentangled = state.get('disentangled', {'sparse': state.get('is_disentangled', False), 'full': state.get('is_disentangled', False)})
+        self._disentangled = {'sparse': False, 'full': False}
+        if any(was_disentangled.values()):
+            warnings.warn("This state was saved before the backgrounds were stored: its spectra are restored, but run SimulateField() again "
+                          "to disentangle them with the background" + (" (and as total fluxes: they were the fluxes inside the PSF stamp)"
+                          if state.get('format_version', 0) < 5 else "") + ". SaveState() then saves the state in the current format.")
         return self
 
 
@@ -3693,14 +3916,9 @@ class MUSEObservation:
 
     def _provenance_header(self) -> fits.Header:
         """ Primary header of the exported products: where they come from and the state of the model. """
-        try:
-            from tiptorch import __version__ as tiptorch_version
-        except Exception:
-            tiptorch_version = 'unknown'
-
         header = fits.Header()
         header['ORIGIN']   = ('TipTorch', 'PSF model of a MUSE NFM observation')
-        header['TTVERS']   = (str(tiptorch_version), 'TipTorch version')
+        header['TTVERS']   = (self._tiptorch_version(), 'TipTorch version')
         header['DATE']     = (datetime.now().isoformat(timespec='seconds'), 'file creation')
         if self.primary_header is not None:
             for key in ('OBJECT', 'DATE-OBS', 'EXPTIME', 'RA', 'DEC'):
@@ -3714,7 +3932,9 @@ class MUSEObservation:
         header['FITTED']   = (','.join(fitted) if fitted else 'none', 'none: calibrator prediction')
         loss_weights = self._last_fit_loss_weights()
         if loss_weights:
-            header['FITLOSS'] = (loss_weights, 'loss weights changed in the last fit')
+            comment = 'last-fit loss weights'
+            # one card holds 65 characters of value + comment; a longer value keeps no comment, instead of a truncation warning
+            header['FITLOSS'] = (loss_weights, comment) if len(loss_weights) + len(comment) <= 65 else loss_weights
         if self.NGS_mag is not None:
             header['NGSMAG'] = (round(self.NGS_mag, 2), 'NGS J magnitude from the IRLOS flux')
         header['NGSJIT'] = (round(float(self.NGS_jitter), 2), '[mas] faint-NGS jitter added to the prediction')
@@ -3744,15 +3964,71 @@ class MUSEObservation:
         return hdu
 
 
+    def _noise_level(self) -> Optional[float]:
+        """ The noise of the quiet slices of the cube: the 5th percentile over the slices of the median sqrt(STAT) of the valid field,
+            empty slices (the Na gap) left out. Sets the quantization step of the compressed flux cubes (see EXPORT_FLUX_STEP). None
+            without STAT. """
+        if '_noise_level_value' not in self.__dict__:
+            level = None
+            if self.cube_stat is not None:
+                valid = self.valid_mask.squeeze().bool().cpu()
+                σ = torch.cat([torch.sqrt(self.cube_stat[i:i + 256][:, valid].clamp(min=0)).median(dim=1).values # by blocks of slices:
+                               for i in range(0, self.cube_stat.shape[0], 256)]).numpy()                         # [N_λ, N_valid] is 1.5 GB
+                σ = σ[np.isfinite(σ) & (σ > 0)]
+                level = float(np.percentile(σ, 5)) if len(σ) else None
+            self.__dict__['_noise_level_value'] = level
+        return self.__dict__['_noise_level_value']
+
+
+    def _image_hdu(self, data, header: Optional[fits.Header] = None, name: Optional[str] = None, compression: Optional[str] = None):
+        """
+        An image extension of Export. compression: None writes it as is; 'flux' quantizes with a fixed step, EXPORT_FLUX_STEP of the noise
+        level of the cube (recorded as QSTEP); 'noise' to 1/EXPORT_QUANTIZE_LEVEL of the noise estimated per slice (QLEVEL). Arrays of
+        less than 2 dimensions are not compressed.
+        """
+        data   = np.ascontiguousarray(data, dtype=np.float32)
+        header = fits.Header() if header is None else header.copy()
+        if compression is None or data.ndim < 2:
+            return fits.ImageHDU(data, header=header, name=name)
+
+        noise = self._noise_level() if compression == 'flux' else None
+        if noise:
+            level = -EXPORT_FLUX_STEP * noise # negative: an absolute step
+            header['QSTEP'] = (-level, '[BUNIT] quantization step: errors <= QSTEP/2')
+        else:
+            level = EXPORT_QUANTIZE_LEVEL
+            header['QLEVEL'] = (level, 'quantized to 1/QLEVEL of the noise per slice')
+        return fits.CompImageHDU(data, header=header, name=name, compression_type='RICE_1', quantize_level=level,
+                                 quantize_method=2, dither_seed=1, tile_shape=(1,) * (data.ndim - 2) + data.shape[-2:])
+
+
+    def _residual(self, full: bool) -> torch.Tensor:
+        """ The data minus the sources and the background, [N_λ, H, W] on CPU: NaN outside the valid field and, in the full cube, at the
+            bad voxels (see _bad_voxel_indices). """
+        model    = self._simulated(full).detach().cpu()
+        data     = self.cube_full if full else self.cube_sparse.cpu()
+        residual = data - model
+        del model
+        residual -= (self.background_full if full else self.background_sparse).detach().cpu().view(-1, 1, 1)
+        residual[:, ~self.valid_mask.squeeze().bool().cpu()] = float('nan')
+        if full:
+            bad = self._bad_voxel_indices()
+            residual[bad[:, 0], bad[:, 1], bad[:, 2]] = float('nan')
+        return residual
+
+
     def Export(
         self,
         folder,
         *,
         psfs: bool     = True,
         spectra: bool  = True,
+        sources: bool  = True,
+        residual: bool = True,
         model: bool    = False,
         spectral: str  = 'full',
         normalize: str = 'sum',
+        compress: bool = True,
         prefix: str | None = None,
         overwrite: bool = True,
         λ_batch_size   = None,
@@ -3763,24 +4039,50 @@ class MUSEObservation:
 
         - <prefix>_spectra.fits: SOURCES, the catalog (ID, name, pixel and sky coordinates, weight), and SPECTRA, a table with the
           wavelength [nm] and one flux column FLUX_<ID> per source (see GetSpectra).
-        - <prefix>_psfs.fits: one image extension PSF_<ID> per source, a [N_λ, N_pix, N_pix] PSF cube normalized as 'normalize' (see
-          GetPSFs) with the WCS of its stamp in the cube; with spectral='sparse', the wavelengths are in the WAVE extension.
-        - <prefix>_model.fits (model=True): the simulated field without background (MODEL) and the background per slice (BACKGROUND).
+        - <prefix>_psfs.fits: one extension PSF_<ID> per source, its PSF cube [N_λ, N_pix, N_pix] normalized as 'normalize' (see GetPSFs).
+        - <prefix>_sources.fits: one extension SRC_<ID> per source, the source as the model puts it in the field: its PSF times its
+          spectrum, [N_λ, N_pix, N_pix] in the flux unit of the cube (GetPSFs(normalize='flux')).
+        - <prefix>_residual.fits: RESIDUAL [N_λ, H, W], the data minus the sources and the background (NaN outside the valid field and at
+          the bad voxels of the cube), and BACKGROUND [N_λ], the background per slice: data = sum of the SRC_<ID> + BACKGROUND + RESIDUAL.
+        - <prefix>_model.fits (model=True): the simulated field without background, MODEL [N_λ, H, W] (the sum of the SRC_<ID>), and
+          BACKGROUND.
+
+        The PSF and source cubes are stamps of the cube, at the place of their source: data[:, j, i] lies at the pixel (STAMPX0 + i,
+        STAMPY0 + j) of the cube (0-based, in their header), and their WCS is the one of the cube shifted to the stamp. A source goes back
+        into the field with field[:, y0:y0 + n, x0:x0 + n] += SRC (x0, y0 = STAMPX0, STAMPY0; cut at the edges of the cube); DS9 shows
+        the pixels of the cube as physical coordinates (LTV1, LTV2). With spectral='sparse', the wavelengths are in a WAVE extension.
+
+        compress: the cubes are written with FITS tile compression, which the FITS readers based on CFITSIO (astropy, DS9, QFitsView, ...)
+        decompress by themselves. The source cubes and the model field are quantized with a fixed step, QSTEP in their header: 1 % of the
+        noise of the quiet slices of the cube, so the errors (at most QSTEP/2) stay ~100 times under the noise. The residual is quantized
+        to 1/16 of its noise per slice (rms error 4 % of the noise), the PSFs to 1/16 of their finest structure (~1e-7 of their peak).
+        See EXPORT_FLUX_STEP.
+        On J0957 (325 x 314 px), a source cube takes 5-8 MB instead of 60 MB, a PSF cube 21 MB, the residual 300 MB instead of 1.5 GB.
+        False writes them uncompressed.
 
         prefix defaults to the name of the reduced cube. Run SimulateField() with the same 'spectral' first, so that the spectra are
-        disentangled: otherwise the approximate PSF-core estimates are written, with a warning.
+        disentangled: otherwise the approximate PSF-core estimates are written, with a warning (the residual and the model field simulate
+        and disentangle them first).
 
         λ_stride: how the full-spectrum PSFs are rendered (see the λ_stride property; None = self.λ_stride). The headers record it as
-        LSTRIDE: in the PSF extensions for the PSFs, in SPECTRA for the PSFs the spectra were disentangled with.
+        LSTRIDE: in the PSF and source extensions for the PSFs, in SPECTRA for the PSFs the spectra were disentangled with.
         """
         full   = self._is_full(spectral)
         folder = Path(folder)
         folder.mkdir(parents=True, exist_ok=True)
         prefix = prefix if prefix is not None else (Path(self.cube_path).stem if self.cube_path is not None else 'MUSE_NFM')
-        (self._ensure_model if (psfs or model) else self._ensure_sources)()
+        (self._ensure_model if (psfs or sources or residual or model) else self._ensure_sources)()
+        if residual or model:
+            self._simulated(full) # first: if the field has to be simulated, it disentangles the spectra that the other files hold
 
-        primary = self._provenance_header()
-        regime  = 'full' if full else 'sparse'
+        λ_batch_size = self.λ_batch_size if λ_batch_size is None else λ_batch_size
+        λ_stride     = self._resolve_λ_stride(λ_stride)
+        primary      = self._provenance_header()
+        regime       = 'full' if full else 'sparse'
+        compression  = lambda kind: kind if compress else None
+        # The sparse wavelengths are not evenly spaced: they are given in a table rather than by the WCS
+        wave = lambda: [] if full else [fits.BinTableHDU.from_columns(
+            [fits.Column(name='WAVE', format='D', unit='nm', array=np.asarray(self.λ_sparse, dtype=float).ravel())], name='WAVE')]
         written = {}
 
         if spectra:
@@ -3797,48 +4099,65 @@ class MUSEObservation:
             fits.HDUList([fits.PrimaryHDU(header=primary), self._catalog_hdu(), spectra_hdu]).writeto(path, overwrite=overwrite)
             written['spectra'] = path
 
+        # The PSF and source cubes, from one simulation of the PSFs: {kind: (path, normalization, extension prefix)}
+        stamps = {}
         if psfs:
-            path = folder / f'{prefix}_psfs.fits'
+            stamps['psfs'] = (folder / f'{prefix}_psfs.fits', normalize, 'PSF')
+        if sources:
+            stamps['sources'] = (folder / f'{prefix}_sources.fits', 'flux', 'SRC')
+        for path, norm, _ in stamps.values():
             header = primary.copy()
-            header['PSFNORM'] = (str(normalize), 'sum|peak|total: unit per slice; flux: source')
-            hdus = [fits.PrimaryHDU(header=header), self._catalog_hdu()]
-            if not full:
-                hdus.append(fits.BinTableHDU.from_columns(
-                    [fits.Column(name='WAVE', format='D', unit='nm', array=np.asarray(self.λ_sparse, dtype=float).ravel())], name='WAVE'))
-            fits.HDUList(hdus).writeto(path, overwrite=overwrite)
+            header['PSFNORM'] = (str(norm), 'sum|peak|total: unit per slice; flux: source')
+            if norm == 'flux':
+                header['BUNIT'] = self.flux_unit
+            fits.HDUList([fits.PrimaryHDU(header=header), self._catalog_hdu(), *wave()]).writeto(path, overwrite=overwrite)
 
+        if stamps:
             # Appended a few sources at a time: the full-spectrum PSFs of a crowded field do not fit in memory together
             ids = self.sources_table.index.tolist()
             chunk = 8
             for start in tqdm(range(0, len(ids), chunk), desc='Exporting PSFs', disable=len(ids) <= chunk):
-                cubes = self.GetPSFs(ids[start:start + chunk], spectral=spectral, normalize=normalize, λ_batch_size=λ_batch_size, λ_stride=λ_stride)
-                for ID, cube in cubes.items():
-                    hdu = cube.to_hdu()
-                    hdu.header['EXTNAME'] = f'PSF_{ID}'
-                    fits.append(path, hdu.data, hdu.header)
-            written['psfs'] = path
+                chunk_ids = ids[start:start + chunk]
+                positions = self._positions(chunk_ids)
+                PSFs = self._source_PSFs(positions, full, λ_batch_size, False, λ_stride)
+                for path, norm, extension in stamps.values():
+                    cubes = self._PSF_cubes(chunk_ids, positions, self._normalize_PSFs(PSFs, full, norm, positions), full, norm, λ_stride)
+                    with fits.open(path, mode='append') as hdul:
+                        for ID, cube in cubes.items():
+                            hdul.append(self._image_hdu(cube.data, cube.header, f'{extension}_{ID}', compression('flux' if norm == 'flux' else 'noise')))
+                    del cubes
+                del PSFs
+            written.update({kind: path for kind, (path, _, _) in stamps.items()})
+
+        if residual or model:
+            background = (self.background_full if full else self.background_sparse).detach().cpu().numpy().astype(np.float32)
+            field_header = self._stamp_header((0, 0), full)
+            for key in ('STAMPX0', 'STAMPY0', 'LTV1', 'LTV2', 'PSFNORM'):
+                del field_header[key]
+            field_header['BUNIT'] = self.flux_unit
+
+        if residual:
+            header = field_header.copy()
+            header['COMMENT'] = 'data = sum of the sources (SRC_<ID>) + BACKGROUND + RESIDUAL'
+            header['COMMENT'] = 'NaN: outside the valid field and at the bad voxels of the cube'
+            path = folder / f'{prefix}_residual.fits'
+            hdul = fits.HDUList([fits.PrimaryHDU(header=primary), self._image_hdu(self._residual(full).numpy(), header, 'RESIDUAL', compression('noise')),
+                                 fits.ImageHDU(background, name='BACKGROUND'), *wave()])
+            hdul.writeto(path, overwrite=overwrite)
+            del hdul
+            written['residual'] = path
 
         if model:
-            simulated = self.simulated_full if full else self.simulated_sparse
-            if simulated is None:
-                simulated = self.SimulateField(full_spectrum=full)
-            background = (self.background_full if full else self.background_sparse).detach().cpu().numpy().astype(np.float32)
-            model_header = self._stamp_header((0, 0), full)
-            for key in ('STAMPX0', 'STAMPY0', 'PSFNORM'):
-                del model_header[key]
-            model_header['BUNIT'] = self.flux_unit
-
             path = folder / f'{prefix}_model.fits'
-            fits.HDUList([
-                fits.PrimaryHDU(header=primary),
-                fits.ImageHDU(simulated.detach().cpu().numpy().astype(np.float32), header=model_header, name='MODEL'),
-                fits.ImageHDU(background, name='BACKGROUND'),
-            ]).writeto(path, overwrite=overwrite)
+            hdul = fits.HDUList([fits.PrimaryHDU(header=primary), self._image_hdu(self._simulated(full).detach().cpu().numpy(), field_header, 'MODEL', compression('flux')),
+                                 fits.ImageHDU(background, name='BACKGROUND'), *wave()])
+            hdul.writeto(path, overwrite=overwrite)
+            del hdul
             written['model'] = path
 
         if self.verbose:
             for kind, path in written.items():
-                print(f"Exported {kind}: {path}")
+                print(f"Exported {kind}: {path} ({path.stat().st_size / 1e6:.1f} MB)")
         return written
 
 
@@ -3915,8 +4234,10 @@ class MUSEObservation:
                 lines.append(item('NGS jitter', f"+{self.NGS_jitter:.0f} mas added to the prediction (NGS J = {self.NGS_mag:.1f} from the IRLOS "
                                                 f"flux, fainter than the calibrator's training stars)", 16))
 
-        lines.append(item('Sparse cube', 'present' if self.simulated_sparse is not None else 'not simulated', 16))
-        lines.append(item('Full cube',   'present' if self.simulated_full   is not None else 'not simulated', 16))
+        for label, simulated, regime in (('Sparse cube', self.simulated_sparse, 'sparse'), ('Full cube', self.simulated_full, 'full')):
+            # After LoadState, the field is rendered from the restored spectra when needed (_simulated)
+            lines.append(item(label, 'present' if simulated is not None else
+                              'restored, rendered from the spectra on first use' if self._disentangled[regime] else 'not simulated', 16))
         stride = self._λ_stride_spectra
         lines.append(item('Full spectra', ('present' + (f" (PSFs: 1 slice in {stride} simulated)" if stride is not None and stride > 1 else ''))
                                           if self._disentangled['full'] else 'not extracted', 16))
