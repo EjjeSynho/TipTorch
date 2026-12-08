@@ -1,15 +1,22 @@
 # TipTorch
 
+<img src="extras/intro_picture.svg" alt="TipTorch overview" width="100%">
+
 > **⚠️ Work in progress:** TipTorch is under active development. APIs, examples and features may change without notice.
 
-TipTorch is a differentiable, GPU-accelerated simulator of adaptive optics (AO) point spread functions (PSFs), built on PyTorch. It predicts the PSF of an observation from its AO telemetry, fits it to the point sources in the data, and models whole fields over the full spectrum.
+**TipTorch** is a fast, differentiable, physics-based simulator of adaptive optics (AO)-corrected astronomical observations, developed within the [astro-TIPTOP](https://github.com/astro-tiptop/TIPTOP) project. It provides a unified framework for point spread function (PSF) simulation, prediction, and reconstruction.
 
-- Differentiable PSF simulation of many wavelengths and sources in parallel, on the GPU
-- PSF prediction from AO telemetry with a machine-learned calibrator
-- Fast PSF fitting to observed data
-- SCAO, SLAO, LTAO and MCAO; compatible with [astro-TIPTOP](https://github.com/astro-tiptop/TIPTOP) configurations
-- Validated on VLT/MUSE Narrow-Field Mode and VLT/SPHERE-IRDIS on-sky data
+## Key features
 
+- **High performance.** GPU-accelerated, batched computations enable efficient simulations across multiple sources, field positions, and wavelengths, including crowded stellar fields observed with integral field units (IFUs).
+
+- **Physical fidelity.** The physics-based model can be calibrated against instrumental data and on-sky observations, enabling direct PSF prediction from instrument telemetry and atmospheric conditions. TipTorch has been calibrated and validated on on-sky data from VLT/MUSE Narrow-Field Mode and VLT/SPHERE-IRDIS.
+
+- **PSF prediction and reconstruction.** TipTorch supports both forward PSF prediction and joint PSF fitting across multiple sources and wavelengths, enabling accurate PSF estimation for downstream scientific analysis and image post-processing.
+
+- **Differentiability.** The PyTorch-based backend provides automatic differentiation through the simulation pipeline, enabling efficient gradient-based optimization, physical parameter estimation, and model calibration.
+
+- **Versatility.** TipTorch supports SCAO, SLAO, LTAO, and MCAO correction schemes and maintains broad compatibility with TIPTOP configuration files.
 
 ## Installation
 
