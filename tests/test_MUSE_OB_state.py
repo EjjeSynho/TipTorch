@@ -5,12 +5,14 @@ lensed quasar J0957-2242 (the four images A-D, fitted, plus a source simulated o
 Checked:
   - the default location: next to the OB cache, <cache name>_state.pth, announced when the OB is loaded again;
   - the settings of the state (λ_stride, max_nan_fraction, an edited display) replace those of the new OB;
-  - the catalog, the spectra (sparse and full, disentangled), the backgrounds, the PSF model, its fit history and the calibrator
-    prediction come back as saved; the bad voxels, the hot pixels and the QC mask are those of the session that saved them;
+  - the state holds parameters only (no spectra, backgrounds or fields) and stays small;
+  - the catalog, the PSF model, its fit history and the calibrator prediction come back as saved; the bad voxels, the hot pixels and
+    the QC mask are those of the session that saved them;
+  - the spectra (sparse and full), the backgrounds and the model fields are disentangled again from the cube by LoadState and match
+    those of the saving session; LoadState(recompute=False) restores the parameters only;
   - GetPSFs, the PSF at a field position and Export (spectra, PSFs, sources, model field) give the results of the session that saved
-    them, the model field rendered again from the spectra without a new disentangling (within one quantization step of its file);
-  - the calibrator is not loaded until needed; the summary (repr) tells where the model fields come from; a new source rebuilds
-    the model keeping the fitted PSF;
+    them (the model field within one quantization step of its file);
+  - the calibrator is not loaded until needed; a new source rebuilds the model keeping the fitted PSF;
   - warnings for a changed calibrator bundle and for other bad_voxels settings.
 
 The OB cache is copied to a temporary folder, so that the state is written there and not into the data folder. ~1-2 min, a few GB of
@@ -53,6 +55,18 @@ def same_tree(a, b) -> bool:
     if torch.is_tensor(a):
         return torch.is_tensor(b) and torch.equal(a.detach().cpu(), b.detach().cpu())
     return a == b
+
+
+def tensors(tree):
+    """ Every tensor of a nested dict / list. """
+    if torch.is_tensor(tree):
+        yield tree
+    elif isinstance(tree, dict):
+        for value in tree.values():
+            yield from tensors(value)
+    elif isinstance(tree, (list, tuple)):
+        for value in tree:
+            yield from tensors(value)
 
 
 def fits_arrays(path) -> dict:
@@ -129,6 +143,12 @@ def main():
         state_path = ob.SaveState(note='test')
         check('SaveState: next to the cache by default', state_path == cache_path.with_name('J0957_state.pth') and state_path.is_file(),
               f'{state_path.name}, {state_path.stat().st_size / 1e3:.0f} kB')
+        saved = torch.load(state_path, map_location='cpu', weights_only=False)
+        largest = max((t.numel() for t in tensors(saved)), default=0)
+        check('the state holds parameters only: no spectra, backgrounds or fields',
+              not any('spectra_' in key for key in saved['sources']) and not any('background' in key for key in saved['spectra'])
+              and largest < ob.N_wvl_full and state_path.stat().st_size < 100e3,
+              f'{state_path.stat().st_size / 1e3:.0f} kB, largest tensor {largest} values, {ob.N_wvl_full} spectral slices')
         ob.cleanup(); del ob; torch.cuda.empty_cache()
 
         # ── A new session ────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -143,10 +163,14 @@ def main():
               f'λ_stride {ob.λ_stride}, max_nan_fraction {ob.max_nan_fraction}, scale {ob.display["scale"]}')
         check('catalog restored (IDs, names, positions, weights)', ob.sources_table.equals(before['catalog']),
               f"{ob.sources_table['name'].tolist()}")
-        check('spectra restored (full and sparse, disentangled)',
-              ob.GetSpectra(spectral='full').equals(before['spectra_full']) and ob.GetSpectra(spectral='sparse').equals(before['spectra_sp'])
-              and all(ob._disentangled.values()))
-        check('backgrounds restored', torch.equal(ob.background_sparse.cpu(), before['bg_sparse']) and torch.equal(ob.background_full, before['bg_full']))
+        # Disentangled again from the cube: the same values on the same machine, the tolerance is for the float rounding of another one
+        err_spectra = max(max_rel(ob.GetSpectra(spectral='full').to_numpy(), before['spectra_full'].to_numpy()),
+                          max_rel(ob.GetSpectra(spectral='sparse').to_numpy(), before['spectra_sp'].to_numpy()))
+        check('spectra disentangled again (full and sparse), with the λ_stride of the saving session',
+              err_spectra < 1e-5 and all(ob._disentangled.values()) and ob._λ_stride_spectra == 3 and
+              ob.GetSpectra(spectral='full').attrs['disentangled'], f'max |Δ| / max {err_spectra:.1e}')
+        err_bg = max(max_rel(ob.background_sparse.cpu(), before['bg_sparse']), max_rel(ob.background_full, before['bg_full']))
+        check('backgrounds solved again', err_bg < 1e-5, f'max |Δ| / max {err_bg:.1e}')
         check('PSF model, fit history and calibrator prediction restored',
               same_tree(ob._tree_to(ob.PSF_model.inputs_manager.to_dict(), 'cpu'), before['inputs']) and ob.fit_history == before['fit_history']
               and same_tree(ob.PSF_prediction, before['prediction']) and not same_tree(ob.PSF_prediction, before['inputs']))
@@ -154,34 +178,30 @@ def main():
               len(ob.bad_voxel_table) == before['bad_voxels'] and (None if ob.hot_pixel_table is None else len(ob.hot_pixel_table)) == before['hot_pixels']
               and torch.equal(ob.mask_full.cpu(), before['mask_full']))
         check('calibrator not loaded until needed', ob.calibrator is None and ob._calibrator_path == before['calibrator'])
-        check('the summary tells that the model fields come from the restored spectra',
-              repr(ob).count('restored, rendered from the spectra on first use') == 2)
+        check('the model fields are simulated by LoadState', ob.simulated_sparse is not None and ob.simulated_full is not None)
 
         err_psf = max(max_rel(ob.GetPSFs('A', spectral='sparse').data, before['PSFs_sparse']),
                       max_rel(ob.GetPSFs(at=(60, 260), spectral='sparse').data, before['PSF_at']))
         check('GetPSFs: the PSFs of the saving session', err_psf == 0, f'max |Δ| / max {err_psf:.1e}')
 
-        products_after = ob.Export(tmp / 'after', spectral='full', residual=False, model=True) # renders the full model field from the spectra
+        products_after = ob.Export(tmp / 'after', spectral='full', residual=False, model=True)
         err_sparse = max_rel(ob._simulated(full=False).cpu(), before['sim_sparse']) # as DisplaySimulation() does
         err_full   = max_rel(ob.simulated_full, before['sim_full'])
-        check('model fields rendered again from the spectra', err_sparse < 1e-5 and err_full < 1e-5 and torch.equal(ob.background_full, before['bg_full']),
-              f'sparse {err_sparse:.1e}, full {err_full:.1e} of the maximum')
+        check('model fields of the saving session', err_sparse < 1e-5 and err_full < 1e-5, f'sparse {err_sparse:.1e}, full {err_full:.1e} of the maximum')
 
-        # Identical files, but for the model field rendered again: within one quantization step of the compressed file
-        errors = {}
+        # The same files. The tolerances are for the float rounding of another machine: one step for the extensions quantized with a
+        # fixed step (QSTEP: the source cubes and the model field), 1e-5 of the maximum for the others
+        errors, limits = {}, {}
         for kind in products_before:
             arrays_before, arrays_after = fits_arrays(products_before[kind]), fits_arrays(products_after[kind])
-            errors.update({f'{kind}/{name}': difference(arrays_after[name][0], *arrays_before[name]) if name in arrays_after else float('inf')
-                           for name in arrays_before})
-        model_steps = errors.pop('model/MODEL', float('inf'))
-        # The quantization makes the two files differ by up to one step where the field rendered again falls on the other side of a step
-        # boundary, plus the rendering difference itself: err_full of the maximum (~0.01 step on J0957)
-        model_before, model_step = fits_arrays(products_before['model'])['MODEL']
-        model_bound = 1 + err_full * float(np.nanmax(np.abs(model_before))) / model_step
-        worst = max(errors, key=errors.get)
+            for name, (array, step) in arrays_before.items():
+                errors[f'{kind}/{name}'] = difference(arrays_after[name][0], array, step) if name in arrays_after else float('inf')
+                limits[f'{kind}/{name}'] = 1 if step else 1e-5
+        worst = max(errors, key=lambda name: errors[name] / limits[name])
         check('Export: the products of the saving session', set(products_after) == {'spectra', 'psfs', 'sources', 'model'} and
-              model_steps <= model_bound and all(e == 0 for e in errors.values()),
-              f'model field within {model_steps:.2f} QSTEP (bound {model_bound:.2f}); other extensions: worst {worst} {errors[worst]:.1e}')
+              all(errors[name] <= limits[name] for name in errors),
+              f"model field within {errors.get('model/MODEL', float('inf')):.2f} QSTEP; worst extension: {worst} {errors[worst]:.1e} "
+              f"(limit {limits[worst]:g})")
 
         # A new source: the model is rebuilt with the calibrator of the state, keeping the fitted PSF
         J_fit = ob.PSF_model.inputs_manager['J_ctrl'].detach().clone()
@@ -204,6 +224,13 @@ def main():
             warnings.simplefilter('always')
             ob._apply_settings({**state['settings'], 'bad_voxels': None})
         check('warning: other bad_voxels settings', any('bad_voxels=False' in str(w.message) for w in caught))
+
+        # The parameters only: the spectra are left to SimulateField()
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            ob.LoadState(recompute=False)
+        check('LoadState(recompute=False): the PSF model without the spectra', ob.PSF_model is not None and not any(ob._disentangled.values())
+              and ob.simulated_sparse is None and ob.simulated_full is None and ob.sources.spectra_full_true is None
+              and 'SimulateField(), SimulateField(full_spectrum=True)' in out.getvalue())
         ob.cleanup()
 
     print(f"\n{sum(results)}/{len(results)} checks passed")

@@ -3564,7 +3564,9 @@ class MUSEObservation:
     # ------------------------------------------------------------------------------------------------------------------------------------
     # State of the OB: saved and restored between sessions
     # ------------------------------------------------------------------------------------------------------------------------------------
-    STATE_FORMAT = 6 # 6: settings, backgrounds and calibrator prediction stored; the source images are extracted again from the cube
+    # 7: parameters only: the spectra and the backgrounds are no longer stored, LoadState disentangles them again from the cubes
+    # 6: settings, spectra, backgrounds and calibrator prediction stored; the source images are extracted again from the cube
+    STATE_FORMAT = 7
 
     @property
     def state_path(self) -> Optional[Path]:
@@ -3639,17 +3641,17 @@ class MUSEObservation:
 
     def SaveState(self, path=None, **metadata) -> Path:
         """
-        Saves what reproduces the results of this OB in a later session, restored by LoadState():
+        Saves the parameters that reproduce the results of this OB in a later session, restored by LoadState():
 
         - the settings of the OB: PSF_size, model_type, bad_voxels, λ_stride, faint_NGS_jitter, max_nan_fraction, display, ...;
-        - the sources: the catalog (IDs, names, positions, weights), the hot pixels found by DetectSources() and the spectra, disentangled
-          or initial, with the background per wavelength solved with them (and bg_prior);
+        - the sources: the catalog (IDs, names, positions, weights) and the hot pixels found by DetectSources();
         - the PSF model: its parameters (calibrator prediction and fits), the calibrator prediction alone (PSF_prediction), the fit
-          history, the faint-NGS jitter and the calibrator bundle it was built with (path and checksum, not its weights).
+          history, the faint-NGS jitter and the calibrator bundle it was built with (path and checksum, not its weights);
+        - which spectra were disentangled with this model (sparse, full) and with which λ_stride, and bg_prior.
 
-        The data are not stored: the cubes stay in their files, and what is derived from them (the images of the sources, the bad voxels,
-        the QC mask) is extracted again by LoadState(). Neither are the simulated fields: they are rendered again from the spectra when
-        needed.
+        Nothing computed from the data is stored, so the state stays small (tens of kB, whatever the number of sources and of spectral
+        slices). The cubes stay in their files; LoadState() extracts the images of the sources, the bad voxels and the QC mask from them
+        again, and disentangles the spectra and the backgrounds again with the saved PSF model, which also simulates the fields.
 
         path: the file to write, state_path by default: next to the OB cache, <cache name>_state.pth, where LoadState() looks for it.
         **metadata: anything to keep with the state (notes, ...), stored under state['metadata'].
@@ -3687,18 +3689,12 @@ class MUSEObservation:
                 'catalog':             deepcopy(self.sources_table),
                 'next_source_id':      self._next_source_id,
                 'hot_pixel_table':     deepcopy(self.hot_pixel_table),
-                # The spectra the sources are rendered with ('spectra_*') and the disentangled total fluxes ('spectra_*_true')
-                'spectra_sparse':      cpu(self.sources.spectra_sparse),
-                'spectra_full':        cpu(self.sources.spectra_full),
-                'spectra_sparse_true': cpu(self.sources.spectra_sparse_true),
-                'spectra_full_true':   cpu(self.sources.spectra_full_true),
             },
+            # The spectra and the backgrounds themselves are not stored: LoadState disentangles them again in these regimes
             'spectra': {
-                'disentangled':      dict(self._disentangled), # with the current PSF model and sources, per spectral regime
-                'λ_stride':          self._λ_stride_spectra,   # of the PSFs the full spectra were disentangled with
-                'background_sparse': cpu(self.background_sparse),
-                'background_full':   cpu(self.background_full),
-                'bg_prior':          cpu(self.bg_prior),
+                'disentangled': dict(self._disentangled), # with the current PSF model and sources, per spectral regime
+                'λ_stride':     self._λ_stride_spectra,   # of the PSFs the full spectra were disentangled with
+                'bg_prior':     cpu(self.bg_prior),
             },
             'model':    model,
             'metadata': metadata,
@@ -3711,7 +3707,7 @@ class MUSEObservation:
         return path
 
 
-    def LoadState(self, path=None, device=None) -> "MUSEObservation":
+    def LoadState(self, path=None, device=None, recompute: bool = True) -> "MUSEObservation":
         """
         Restores a state saved by SaveState() onto this OB, loaded from the same files:
 
@@ -3719,13 +3715,17 @@ class MUSEObservation:
             ob.LoadState()  # from state_path, next to the cache; or ob.LoadState(path)
 
         The settings of the state replace those given to the constructor, except bad_voxels, which act when the cube is loaded (a warning
-        tells when they differ). The sources are extracted again from the cube with the saved catalog; their spectra, the background and
-        the PSF model come back as they were saved, so that GetSpectra, GetPSFs and Export give the results of the session that saved them.
-        The simulated fields are rendered again from the spectra on first use (DisplaySimulation, Export(model=True)). The calibrator
-        bundle is loaded only if needed (InitSimulation, FineTuneCalibrator, a model built for new sources); a warning tells when it
-        changed since the state was saved.
+        tells when they differ). The sources are extracted again from the cube with the saved catalog and the PSF model comes back as it
+        was saved. The state holds no spectra: where the saving session had disentangled them with this model (sparse, full), they are
+        disentangled again from the cube, as SimulateField() does, with the backgrounds and the simulated fields. GetSpectra, GetPSFs and
+        Export then give the results of the session that saved the state (the same values on the same machine, up to the float rounding
+        of the solve on another one). The full spectrum takes as long as it took in that session (a few seconds for a handful of
+        sources). The calibrator bundle is loaded only if needed (InitSimulation, FineTuneCalibrator, a model built for new sources); a
+        warning tells when it changed since the state was saved.
 
         path: the state file, state_path by default. device: where the restored tensors go, the OB's device by default.
+        recompute: False restores the parameters only and leaves the spectra to SimulateField(), e.g. for a large field when only the
+        PSFs are needed.
         Returns the OB.
         """
         path = Path(path) if path is not None else self.state_path
@@ -3758,7 +3758,7 @@ class MUSEObservation:
         self.sources_table   = deepcopy(sources['catalog']) # as saved, names and weights included
         self._next_source_id = sources['next_source_id']
         for name in ('spectra_sparse', 'spectra_sparse_true', 'spectra_full', 'spectra_full_true'):
-            if sources[name] is not None: # the full spectra stay on CPU, as in the rest of the pipeline
+            if sources.get(name) is not None: # format 6 only; the full spectra stay on CPU, as in the rest of the pipeline
                 setattr(self.sources, name, self._tree_to(sources[name], 'cpu' if 'full' in name else device))
 
         # The PSF model
@@ -3782,17 +3782,32 @@ class MUSEObservation:
             if model['calibrator'] is not None:
                 self._calibrator_path = self._find_calibrator(model['calibrator'])
 
-        # The spectra and the background, as disentangled
         spectra = state['spectra']
-        self._disentangled     = dict(spectra['disentangled'])
-        self._λ_stride_spectra = spectra['λ_stride']
-        self.background_sparse = self._tree_to(spectra['background_sparse'], device)
-        self.background_full   = self._tree_to(spectra['background_full'], 'cpu')
-        self.bg_prior          = self._tree_to(spectra['bg_prior'], device)
-        self.simulated_sparse, self.simulated_full = None, None # rendered again from the spectra on first use (_simulated)
-
+        self.bg_prior = self._tree_to(spectra['bg_prior'], device)
+        self.simulated_sparse, self.simulated_full = None, None
         if self.verbose:
             print(f"OB state restored <- {path} (saved {state.get('saved', '?')})")
+
+        if 'background_sparse' in spectra:
+            # Format 6: the spectra and the backgrounds as saved; the fields are rendered from them on first use (_simulated)
+            self._disentangled     = dict(spectra['disentangled'])
+            self._λ_stride_spectra = spectra['λ_stride']
+            self.background_sparse = self._tree_to(spectra['background_sparse'], device)
+            self.background_full   = self._tree_to(spectra['background_full'], 'cpu')
+            return self
+
+        # The spectra, the backgrounds and the fields: disentangled again from the cubes where the saving session had them
+        self._disentangled, self._λ_stride_spectra = {'sparse': False, 'full': False}, None
+        regimes = [regime for regime in ('sparse', 'full') if spectra['disentangled'].get(regime)] if self.PSF_model is not None else []
+        if regimes and not recompute:
+            if self.verbose:
+                calls = ', '.join('SimulateField(' + ('full_spectrum=True' if regime == 'full' else '') + ')' for regime in regimes)
+                print(f"The spectra are not disentangled (recompute=False): run {calls} for them.")
+            return self
+        for regime in regimes:
+            if self.verbose:
+                print(f"Disentangling the {regime} spectra again from the cube...")
+            self.SimulateField(full_spectrum=regime == 'full', λ_stride=spectra['λ_stride'] if regime == 'full' else None)
         return self
 
 
@@ -3813,7 +3828,7 @@ class MUSEObservation:
 
     def _simulated(self, full: bool) -> torch.Tensor:
         """
-        The simulated field of a spectral regime, without background. When there is none (after LoadState), it is rendered from the
+        The simulated field of a spectral regime, without background. When there is none (a state of format 6), it is rendered from the
         disentangled spectra if they are up to date (the field SimulateField made with them); otherwise SimulateField simulates the
         field and disentangles the spectra.
         """
@@ -4235,7 +4250,7 @@ class MUSEObservation:
                                                 f"flux, fainter than the calibrator's training stars)", 16))
 
         for label, simulated, regime in (('Sparse cube', self.simulated_sparse, 'sparse'), ('Full cube', self.simulated_full, 'full')):
-            # After LoadState, the field is rendered from the restored spectra when needed (_simulated)
+            # A state of format 6 restores the spectra without the field: it is rendered from them when needed (_simulated)
             lines.append(item(label, 'present' if simulated is not None else
                               'restored, rendered from the spectra on first use' if self._disentangled[regime] else 'not simulated', 16))
         stride = self._λ_stride_spectra
