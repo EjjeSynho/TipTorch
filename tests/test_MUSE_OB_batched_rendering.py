@@ -34,6 +34,7 @@ import matplotlib
 matplotlib.use('Agg')
 import numpy as np
 import torch
+from scipy.ndimage import binary_erosion
 
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 
@@ -366,6 +367,76 @@ def main():
     check("disentangling: zero fluxes at a wavelength without valid pixels, the other wavelengths unchanged",
           bool(torch.isfinite(spectrum).all()) and float(spectrum[2].abs().max()) == 0.0 and rel(spectrum[others], linear[1][others]) < 1e-6,
           f"rel. difference of the others {rel(spectrum[others], linear[1][others]):.1e}")
+
+    # ---------------------------------------------------------------- background floor of the fit
+    cube, valid_ = ob.cube_sparse.clone(), ob.valid_mask > 0
+    w = weights_for('equal')
+    with torch.no_grad():
+        field_ = ob.simulate_sparse(None, w.subset)[0]
+        L_none = float(ob.loss(field_, w))
+        core   = ob.sources.spectra_sparse.clone() # initial spectra: averages over the PSF core
+        floor  = ob.EstimateBackgroundFloor(fraction=1e-3, margin=30).clone()
+        inner  = torch.as_tensor(binary_erosion(valid_.squeeze().cpu().numpy(), structure=np.ones((3, 3)), iterations=30), device=device)
+        below  = torch.stack([(cube[i][inner] < floor[i]).float().mean() for i in range(N_λ)])
+        check("background floor: the level under which 0.1 % of the pixels of the valid field lie", bool(((below > 5e-4) & (below < 2e-3)).all()),
+              f"{100 * float(below.min()):.2f}-{100 * float(below.max()):.2f} % of the pixels below it; floor {[round(v, 2) for v in floor.tolist()]}")
+
+        L_floor = float(ob.loss(field_, w))
+        shift   = ob.sources.spectra_sparse - core # the core spectra follow the floor (where the core lies in the valid field)
+        ob.background_floor = None
+        ob.cube_sparse = cube - floor.view(-1, 1, 1) * valid_
+        L_manual = float(ob.loss(field_, w))
+        check("background floor: the loss of the fit is the one of the cube minus the floor, the core spectra are lowered by it",
+              abs(L_floor - L_manual) < 1e-6 * abs(L_manual) and abs(L_floor - L_none) > 1e-3 * abs(L_none) and
+              float((shift.median(dim=0).values + floor).abs().max()) < 1e-4,
+              f"loss {L_floor:.6f} vs {L_manual:.6f} (without floor {L_none:.6f}); core spectra shifted by -floor within "
+              f"{float((shift.median(dim=0).values + floor).abs().max()):.1e}")
+
+        # A pedestal moves the floor by as much; pixels without data (zeros) do not pull it to zero as they do the minimum
+        ob.cube_sparse = (cube + 50.0) * valid_
+        holes = inner.flatten().nonzero().squeeze(-1)[:: max(int(inner.sum()) // 40, 1)]
+        ob.cube_sparse.view(N_λ, -1)[:, holes] = 0.0
+        shifted = ob.EstimateBackgroundFloor(fraction=1e-3, margin=30)
+        minimum = torch.stack([ob.cube_sparse[i][inner].min() for i in range(N_λ)])
+        check("background floor: follows a pedestal of the cube, whatever its pixels without data",
+              float((shifted - floor - 50.0).abs().max()) < 0.1 and float(minimum.abs().max()) == 0.0,
+              f"+50 counts with {len(holes)} zero pixels: floor moved by {float((shifted - floor).min()):.2f}..{float((shifted - floor).max()):.2f}, the minimum is 0")
+        ob.cube_sparse = cube
+        ob.background_floor = None
+
+    # ---------------------------------------------------------------- robust background (bg_mask)
+    # A synthetic field of the sources over a constant, then with light the model does not have between the sources (a wide blob)
+    truth    = (torch.rand(N_λ, N, generator=g) * 500 + 20).to(data)
+    bg_true  = torch.linspace(-6.0, 4.0, N_λ, device=device)
+    valid    = ob.valid_mask.squeeze().to(data)
+    between  = ob._background_pixels()
+    clean    = add_ROIs(torch.zeros_like(data), PSFs * truth.T.view(N, N_λ, 1, 1), srcs.slices_local, srcs.slices_global) + bg_true.view(-1, 1, 1)
+    yy, xx   = torch.meshgrid(torch.arange(H, device=device), torch.arange(W, device=device), indexing='ij')
+    blob     = 30.0 * torch.exp(-((xx - 0.62 * W)**2 + (yy - 0.6 * H)**2) / (2 * 25.0**2))
+    share    = float((blob[between] > 1.0).float().mean())
+    worst    = lambda bg: float((bg - bg_true).abs().max())
+
+    for solver_ in ('linear', 'nonlinear'):
+        _, spectrum, bg = ob.disentangle_flux(srcs, PSFs, clean, solver=solver_, pixel_weights=valid, bg_mask=between)
+        check(f"robust background, {solver_} solver: the constant and the fluxes of a synthetic field", worst(bg) < 2e-3 and rel(spectrum, truth) < 1e-3,
+              f"background within {worst(bg):.1e}, fluxes rel. error {rel(spectrum, truth):.1e}")
+
+    lsq    = ob.disentangle_flux(srcs, PSFs, clean + blob, solver='linear', pixel_weights=valid)
+    robust = ob.disentangle_flux(srcs, PSFs, clean + blob, solver='linear', pixel_weights=valid, bg_mask=between)
+    left   = torch.stack([(clean + blob - robust[0])[i][between].median() for i in range(N_λ)])
+    check("robust background: light between the sources that the model does not have moves it far less than the least-squares one",
+          worst(robust[2]) < 0.25 * worst(lsq[2]) and float(left.abs().max()) < 1e-3,
+          f"off by {worst(robust[2]):.2f} against {worst(lsq[2]):.2f} (a blob of 30 counts, above 1 count on {share:.0%} of the pixels between the sources); "
+          f"median residual between the sources {float(left.abs().max()):.1e}")
+
+    weights_ = valid.expand(N_λ, H, W).clone()
+    weights_[:, : H // 2] = 0.0 # half of the field out of the fit, with wrong data in it
+    spoiled  = clean.clone()
+    spoiled[:, : H // 2] += 100.0
+    half = [k for k, ((y0, y1), _) in enumerate(srcs.slices_global) if y0 >= H // 2] # the sources whose stamp is in the fitted half
+    _, spectrum, bg = ob.disentangle_flux(srcs, PSFs, spoiled, solver='linear', pixel_weights=weights_, bg_mask=between)
+    check("robust background: pixels of zero weight are left out of the median", worst(bg) < 2e-3 and rel(spectrum[:, half], truth[:, half]) < 1e-3,
+          f"background within {worst(bg):.1e}, fluxes of the {len(half)} sources inside the fitted half rel. error {rel(spectrum[:, half], truth[:, half]):.1e}")
 
     if cuda:
         _, peak = peak_memory(lambda: ob.disentangle_flux(srcs, PSFs, data, solver='nonlinear', flux_reg=1e-7), device)

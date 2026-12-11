@@ -155,7 +155,7 @@ def evaluate_cube(cube: str, bundle=None, mode: str = 'predicted', device=defaul
                  for k in ob.PSF_model.get_param_names() if k not in ('dx_ctrl', 'dy_ctrl', 'F_norm', 'src_dirs_x', 'src_dirs_y')}
 
     if mode == 'fitted':
-        ob.FitPSFModel(repeat=3, max_iter=200)
+        ob.FitPSFModel(repeat=3, max_iter=200, loss_weights={'positive': 0.2, 'log': 5e5}) # the weights of a crowded field, see FitPSFModel
     else:
         ob.FitPSFModel(fit=['astrometry'], repeat=1, max_iter=200)
 

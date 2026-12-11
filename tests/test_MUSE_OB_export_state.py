@@ -239,6 +239,7 @@ def main():
             'calibrator':   ob._calibrator_path,
         }
 
+        floor = ob.EstimateBackgroundFloor().cpu().clone() # a setting of the fit: saved with the state
         state_path = ob.SaveState(note='test')
         check('SaveState: next to the cache by default', state_path == cache_path.with_name('J0957_state.pth') and state_path.is_file(),
               f'{state_path.name}, {state_path.stat().st_size / 1e3:.0f} kB')
@@ -260,6 +261,9 @@ def main():
         check('settings restored (λ_stride, max_nan_fraction, edited display)',
               ob.λ_stride == 3 and ob.max_nan_fraction == 0.6 and ob.display['scale'] == 'equalize',
               f'λ_stride {ob.λ_stride}, max_nan_fraction {ob.max_nan_fraction}, scale {ob.display["scale"]}')
+        check('background settings restored (method, floor of the fit)',
+              ob.background_method == 'median' and ob.background_floor is not None and torch.equal(ob.background_floor.cpu(), floor),
+              f'{ob.background_method}, floor {[round(v, 3) for v in floor.tolist()]}')
         check('catalog restored (IDs, names, positions, weights)', ob.sources_table.equals(before['catalog']),
               f"{ob.sources_table['name'].tolist()}")
         # Disentangled again from the cube: the same values on the same machine, the tolerance is for the float rounding of another one

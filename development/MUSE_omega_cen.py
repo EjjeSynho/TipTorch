@@ -7,17 +7,14 @@ import sys, os
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import torch
-import random
 import numpy as np
 import pandas as pd
-import torch.nn as nn
-import torch.optim as optim
 import matplotlib.pyplot as plt
 
-from tqdm import tqdm
 from pathlib import Path
-from tiptorch._config import default_device, project_settings
+from tiptorch._config import WEIGHTS_FOLDER, project_settings
 from tools.observations import MUSEObservation
+from tools.multisources import PlotSourcesProfiles, extract_ROIs
 from datasets.MUSE_STD_dataset.STD_dataset_utils import MatchRawWithCubes
 
 data_folder = Path(project_settings["MUSE_data_folder"]) / "omega_cluster"
@@ -28,6 +25,13 @@ CACHE_FOLDER = data_folder / "cached_cubes"
 
 default_device = torch.device("cuda:0")
 
+# 'predicted': the PSF model is the calibrator prediction, only the astrometry is fitted. 'fitted': the whole PSF model is fitted
+mode = 'predicted'
+# The loss weights of a full fit of a crowded field (the 'fitted' mode), the others keep their defaults
+CROWDED_LOSS_WEIGHTS = {'positive': 0.2, 'log': 5e5}
+# Full-spectrum PSFs: 1 simulates every slice of the cube, N one slice in N (9: ~7x faster, PSFs within 1e-5)
+λ_stride = 1
+
 #%%
 files_matches, _ = MatchRawWithCubes(RAW_FOLDER, CUBES_FOLDER, verbose=False)
 
@@ -35,15 +39,15 @@ reduced_cube = "DATACUBEFINALexpcombine_20200224T050448_7388e773.fits"
 # reduced_cube = "ADP.2019-05-30T08-10-58.821.fits" # meh
 # reduced_cube = "ADP.2021-05-19T05-26-01.345.fits" # meh
 # reduced_cube = "ADP.2021-05-19T05-26-01.337.fits"
+# reduced_cube = "ADP.2021-05-19T05-26-01.303.fits"
 
 # reduced_cube = "DATACUBEFINALscipost_20191102T010934_fb6f4016.fits"
 # reduced_cube = "DATACUBEFINALscipost_20220531T034028_d33feab3.fits" # One source is nuts
-# reduced_cube = "ADP.2022-06-20T16-50-01.871.pickle"
+# reduced_cube = "ADP.2022-06-20T16-50-01.871.fits"
 
 raw_file   = RAW_FOLDER   / files_matches.loc[files_matches['cube'] == reduced_cube]['raw'].values[0]
 cube_path  = CUBES_FOLDER / reduced_cube
 cache_path = CACHE_FOLDER / f"{cube_path.stem}.pickle"
-
 
 #%%
 ob = MUSEObservation(
@@ -54,46 +58,15 @@ ob = MUSEObservation(
     # model_type='Moffat', #'psfao', #'TipTorch',
     # model_type='psfao', #'TipTorch',
     model_type='TipTorch',
-    device=default_device
+    device=default_device,
+    λ_stride=λ_stride,
 )
-ob.λ_batch_size = ob.λ_full.shape[0] // 3 + 1
-
-if reduced_cube.replace('.fits', '').endswith('303'):
-    bg_custom = np.array([-6.7931, -5.4455, -4.1980, -3.6123, -2.8540, -2.2158, -1.5991])
-    ob.bg_prior = torch.tensor(bg_custom, device=ob.device, dtype=ob.cube_sparse.dtype)
-    
-elif reduced_cube.replace('.fits', '').endswith('345'):
-    bg_custom = np.array([-8, -7, -5, -4.5, -4, -3.5, -5])
-    ob.bg_prior = torch.tensor(bg_custom, device=ob.device, dtype=ob.cube_sparse.dtype)
-    
-elif reduced_cube.replace('.fits', '').endswith('337'):
-    bg_custom = np.array([-8, -6, -4, -3.5, -3.5, -3, -5])
-    bg_addend = np.array([2.3296, 1.8386, 1.1218, 1.0374, 1.3269, 1.2559, 3.5082]) * 0.9
-    bg_custom += bg_addend
-    ob.bg_prior = torch.tensor(bg_custom, device=ob.device, dtype=ob.cube_sparse.dtype)
-
-elif reduced_cube == "DATACUBEFINALscipost_20220531T034028_d33feab3.fits":
-    bg_custom = np.array([90, 120, 130, 130, 140, 130, 110])
-    ob.bg_prior = torch.tensor(bg_custom, device=ob.device, dtype=ob.cube_sparse.dtype)
-
-elif reduced_cube == "DATACUBEFINALscipost_20191102T010934_fb6f4016.fits":
-    bg_custom = np.array([100, 90, 70, 60, 57, 47, 37])
-    ob.bg_prior = torch.tensor(bg_custom, device=ob.device, dtype=ob.cube_sparse.dtype)
-
-# ob.cube_sparse -= torch.tensor(bg_custom, device=ob.device, dtype=ob.cube_sparse.dtype).view(-1, 1, 1)
-# ob.bg_prior     = torch.zeros(ob.N_wvl, device=ob.device, dtype=ob.cube_sparse.dtype)
 
 #%%
-from tiptorch.tools.utils import seeing, rad2arc
-from astropy.io import fits
+from tiptorch.tools.utils import rad2arc
 
-with fits.open(cube_path) as hdul:
-    try:
-        OBID1 = hdul[0].header['OBID1']
-    except KeyError:
-        OBID1 = hdul[0].header['HIERARCH ESO OBS ID']
-        
-    EXPTIME = hdul[0].header['EXPTIME'] / 60.0
+OBID1   = ob.primary_header.get('OBID1', ob.primary_header.get('HIERARCH ESO OBS ID'))
+EXPTIME = ob.primary_header['EXPTIME'] / 60.0
 
 print(f"Metadata for {reduced_cube}:\n")
 
@@ -118,199 +91,107 @@ print(f"{'Seeing':<{col_w}}  {seeings:.2f} arcsec")
 print(f"{'NGS mag':<{col_w}}  {NGS_mag:.2f}")
 
 #%%
-from tools.multisources import DisplaySpectralCube
-from matplotlib.colors import LogNorm
+# The sources: the pre-processed HST catalog of the field, positions in [asec] from the field center
+sources_df = pd.read_csv(data_folder / f'metadata/HST_srcs_{cube_path.stem}.csv').set_index('ID').dropna()
 
-bg_custom = np.array([-8, -6, -4, -3.5, -3.5, -3, -5]) * -1
-
-img = (ob.cube_sparse.cpu().numpy() - bg_custom.reshape(-1, 1, 1))[ob.ROI_plot]
-
-# display_norm = LogNorm(vmin=1, vmax=img.sum(axis=0).max().item()) # again, rather empirical values
-# plt.imshow(img.sum(axis=0), norm=display_norm, origin='lower')
-
-idx = 0
-
-display_norm = LogNorm(vmin=1, vmax=img[idx, ...].max().item()) # again, rather empirical values
-plt.imshow(img[idx, ...], norm=display_norm, origin='lower')
-plt.colorbar(label='Flux, [a.u.]')
-
-plt.axis('off')
-plt.show()
-
-# color_kwargs = {
-#     'saturation':  2.0,
-#     'contrast'  :  1.0,
-#     'wb_shift'  : -0.1,
-#     'mg_shift'  :  0.075,
-#     'vmin'      :  1,
-#     'vmax'      :  5e4,
-# }
-
-# λ_vis_sparse = np.linspace(440, 750, ob.N_wvl)
-
-# _ = DisplaySpectralCube(
-#     img,
-#     cmap = None, # RGB rendering
-#     wavelengths = λ_vis_sparse,
-#     title = "Model (full spectrum)",
-#     **color_kwargs
-# )
-
-
-#%%
-# Read pre-processed HST data from DataFrame
-sources_file = data_folder / f'metadata/HST_srcs_{cube_path.stem}.csv'
-
-with open(sources_file, 'r') as f:
-    sources_df = pd.read_csv(f)
-
-sources_df.set_index('ID', inplace=True)
-sources_df.dropna(inplace=True)
 sources = sources_df[['x, [asec]', 'y, [asec]', 'flux (total, normalized)']].copy()
-sources.rename(
-    columns = {
-        'x, [asec]': 'x_peak',
-        'y, [asec]': 'y_peak',
-        'flux (total, normalized)': 'peak_value'
-    },
-    inplace=True
-)
+sources.columns = ['x_peak', 'y_peak', 'peak_value']
 sources[['x_peak', 'y_peak']] = sources[['x_peak', 'y_peak']] * 1e3 / 25.0 + ob.field_center # [asec] -> [pix]
+sources['weight'] = 1.0 # all the sources take part in the fit
 
-#%
-# Find almost dublicates
-# coords = sources[['x_peak', 'y_peak']].values
-# from sklearn.neighbors import NearestNeighbors
-# nbrs = NearestNeighbors(n_neighbors=2, algorithm='ball_tree').fit(coords)
-# distances, indices = nbrs.kneighbors(coords)
-
-#%
-# Add weight column for later use (e.g. in loss function)
-sources['weight'] = 1.0
+# The OB needs integer source IDs: catalog labels such as 'R0012465' (d33feab3, fb6f4016) become the names of the sources
+sources['HST ID'] = sources.index
+if not pd.api.types.is_integer_dtype(sources.index):
+    sources['name'] = sources.index.astype(str)
+    sources.index   = pd.RangeIndex(len(sources), name='ID')
 
 # Leave the first N brighest sources
 # sources = sources.nlargest(200, 'peak_value')
 
 ob.sources_table = sources
 
-# ob.ExtractSources(verbose=True, max_nan_fraction=0.7)
+#%%
+# Background, stage 1 (before any PSF model): the level that leaves just a few pixels of every sparse slice below zero. It is subtracted
+# from the cube wherever the PSF model is shaped (the initial spectra of the sources and the loss of FitPSFModel), so that the fit
+# sees neither the negative pedestal of an over-subtracted sky nor the positive one of a cube without sky subtraction
+bg_floor = ob.EstimateBackgroundFloor(fraction=1e-3, margin=30)
+# bg_floor = ob.background_floor = [-8, -7, -5, -4.5, -4, -3.5, -5] # or set by hand, one value per sparse wavelength
 
-# ob.DisplaySources(draw_box_size=5)
-
-ob.InitSimulation()
+ob.DisplayField()
 
 #%%
-ob.FitPSFModel(repeat=3, max_iter=200)
-# ob.FitPSFModel(repeat=1, max_iter=500)
+# The PSF model, kept between the sessions in a state of the OB. A state is reused if it is newer than the installed calibrator bundle
+# (a 'predicted' model is its prediction); an older one is kept under a .stale name instead of being overwritten
+state_file = data_folder / f"metadata/OB_state_{mode}_{ob.model_type}_{cube_path.stem}.pth"
+calibrator_bundle = WEIGHTS_FOLDER / 'NFM_calibrator/NFM_calibrator_bundle.pth'
 
-#%%
-from tiptorch.PSF_models.NFM_wrapper import PSFModelNFM
+if state_file.exists() and state_file.stat().st_mtime < calibrator_bundle.stat().st_mtime:
+    state_file.rename(state_file.with_suffix('.pth.stale'))
+    print(f"{state_file.name} predates the installed calibrator: renamed to .stale, not loaded")
 
-model_cache = data_folder / f"metadata/PSF_model_predicted_{ob.model_type}_{cube_path.stem}.pt"
-
-# Saved models are reused only if they belong to the current state: the same J [mas] gives a 1.33x wider jitter kernel since 2026-10-08
-# (TipTorch.JitterKernel), so older saves describe another PSF, and a saved prediction must be newer than the installed calibrator. Stale
-# files are kept (renamed with a .stale suffix) instead of being overwritten: the June 2026 ones are also in metadata/archive_2026-06
-from datetime import datetime
-
-def reusable_cache(path, newer_than=datetime(2026, 10, 8).timestamp()):
-    if not path.exists():
-        return False
-    if path.stat().st_mtime > newer_than:
-        return True
-    path.rename(path.with_suffix('.pt.stale'))
-    print(f"{path.name} predates the current PSF model / calibrator: renamed to .stale, not loaded")
-    return False
-
-if reusable_cache(model_cache, newer_than=max(datetime(2026, 10, 8).timestamp(), Path(ob.calibrator.checkpoint_path).stat().st_mtime)):
-    print("Loading PSF model from cache...")
-    model_data = torch.load(model_cache)
-    ob.PSF_model = PSFModelNFM.load(model_data, device=ob.device, config=ob.model_config)
+if state_file.exists():
+    ob.LoadState(state_file, recompute=False) # the sources, the floor and the PSF model; the fluxes are solved below
 else:
-    print("Fitting PSF model...")
-    ob.FitPSFModel(fit=['astrometry'], repeat=1, max_iter=200)
-    model_data = ob.PSF_model.save()#cpu=True)
-    torch.save(model_data, model_cache)
-    print(f"PSF model saved to {model_cache}")
+    ob.InitSimulation()
+    if mode == 'fitted':
+        # Crowded field: a weaker penalty on the model above the data and a stronger log term. The default penalty holds the halos
+        # under the data wherever the stars overlap (5-14 % at 4-50 px on .303), and the faint stars absorb the light left there
+        ob.FitPSFModel(repeat=3, max_iter=200, loss_weights=CROWDED_LOSS_WEIGHTS)
+    else:
+        ob.FitPSFModel(fit=['astrometry'], repeat=1, max_iter=200)
+    ob.SaveState(state_file)
 
 #%%
-from tiptorch.PSF_models.NFM_wrapper import PSFModelNFM
+# Background, stage 2: the fluxes of the sources and the background are solved from the cube itself (not from the cube minus the
+# floor: the result does not depend on the floor). background='median' (the default of the OB): the constant that leaves a zero
+# median residual between the sources, i.e. what the model of the sources does not explain there. background_sparse is the whole
+# background and the last row of the table what stage 1 left. In a crowded field every pixel holds star light, so the level depends
+# on the halos of the PSF model and lies on either side of the floor: below it if they explain light in the darkest pixels too
+field_disentangled = ob.SimulateField(full_spectrum=False, disentangle_spectra=True, force_cpu=False, background='median')
 
-model_cache = data_folder / f"metadata/PSF_model_fitted_{ob.model_type}_{cube_path.stem}.pt"
+bg_floor = ob.background_floor
+bg_table = pd.DataFrame(
+    {'floor': bg_floor.cpu().numpy(), 'background': ob.background_sparse.cpu().numpy(), 'background - floor': (ob.background_sparse - bg_floor).cpu().numpy()},
+    index=pd.Index(np.round(np.asarray(ob.λ_sparse).ravel()).astype(int), name='λ, [nm]')
+)
+print(bg_table.T.round(2).to_string())
 
-if reusable_cache(model_cache):
-    print("Loading PSF model from cache...")
-    model_data = torch.load(model_cache)
-    ob.PSF_model = PSFModelNFM.load(model_data, device=ob.device, config=ob.model_config)
-else:
-    print("Fitting PSF model...")
-    ob.FitPSFModel(repeat=3, max_iter=200)
-    model_data = ob.PSF_model.save()
-    torch.save(model_data, model_cache)
-    print(f"PSF model saved to {model_cache}")
-
-#%%
-# field_disentangled = ob.SimulateField(full_spectrum=False, disentangle_spectra=True, force_cpu=False)
-ob.FitPSFModel(fit=['astrometry'], repeat=1, max_iter=200)
-
-#%%
-# First pass: the fluxes and the background are solved together (a bg_prior, when set above, fixes the background). Without the
-# disentangling here (disentangle_spectra=False), the residue below is taken against the crude core-extracted spectra and the background
-# comes out 5-10 counts too low in the blue: the flux fit then inflates the sources to explain the pedestal and the stacked model peak
-# ends up 20-30 % too bright at 485 nm (2026-11-29)
-field_disentangled = ob.SimulateField(full_spectrum=False, disentangle_spectra=True, force_cpu=False)
-
-#%%
-# Background left between the sources once the model AND the current background are removed. SimulateField returns the field without
-# the background, so it is subtracted here as well: otherwise the correction contains the background itself and bg_testo counts it twice
-residue_sparse = (ob.cube_sparse - field_disentangled - ob.background_sparse.view(ob.N_wvl, 1, 1)) * ob.valid_mask
-bg_correct = ob.ExtractBackgroundFromResidue(residue_sparse, min_radius=2, max_radius=22, border_margin = 30, regime='median', show=True)
-bg_testo = ob.background_sparse + bg_correct.squeeze()
-
-#%%
-ob.bg_prior = bg_testo
-ob.background_sparse *= 0.0
-
-field_disentangled = ob.SimulateField(full_spectrum=False, disentangle_spectra=True, force_cpu=False)
 # The model field carries no background: remove it from the data too, so that the profiles and the error metrics below compare like with like
-data_img = ob.cube_sparse.clone() - ob.background_sparse.view(ob.N_wvl, 1, 1)
+data_img = ob.cube_sparse - ob.background_sparse.view(ob.N_wvl, 1, 1)
 
 #%%
-from tools.multisources import DisplaySpectralCube, PlotSourcesProfiles, extract_ROIs, add_ROIs
+# Check of the background against HST: the flux of a source must be proportional to its HST flux, whatever its brightness, and a
+# background off by a fraction of a count bends this relation at the faint end (0.4 counts: 30-60 % for the faintest fifth of the
+# stars). Median MUSE / HST flux per brightness quintile, relative to the brightest one: 1 everywhere for the right background,
+# below 1 at the faint end if it is too high. The peak errors below do NOT tell: they are lowest for a background that is too high
+spectra_sparse = ob.GetSpectra(spectral='sparse')                                  # [N_λ] x [N_src], total fluxes
+HST = sources_df.loc[ob.sources_table.loc[spectra_sparse.columns, 'HST ID']]      # the HST catalog in the order of the sources
 
-# DisplaySpectralCube collapses λ with a mean (VisualizeSources used a sum), hence the 1/N_wvl in the limits
-display_vmin = 1.0 / ob.N_wvl
-display_vmax = data_img.mean(dim=0).max().item() # again, rather empirical values
-diff_img = (data_img - field_disentangled) * ob.valid_mask
+rows = {}
+for band, λ_pivot in {'F606W': 592.0, 'F625W': 631.0, 'F814W': 806.0}.items():
+    if band not in HST.columns:
+        continue
+    flux_MUSE = np.array([np.interp(λ_pivot, spectra_sparse.index, spectra_sparse[ID]) for ID in spectra_sparse.columns])
+    flux_HST  = HST[band].to_numpy(dtype=float)
+    quintiles = np.array_split(np.argsort(-flux_HST), 5) # from the brightest to the faintest
+    ratio = np.array([np.median(flux_MUSE[q] / flux_HST[q]) for q in quintiles])
+    rows[f'{band} ({λ_pivot:.0f} nm)'] = list(ratio / ratio[0]) + [100.0 * np.mean(flux_MUSE <= 0)]
 
-for arr, title in zip([data_img, field_disentangled, diff_img], ['Data', 'Model', 'Difference']):
-    DisplaySpectralCube(arr, sources=ob.sources, ROI=ob.ROI_plot, cmap='viridis', vmin=display_vmin, vmax=display_vmax, title=title)
-
-PlotSourcesProfiles(data_img, field_disentangled, ob.sources.table, show=False, radius=16, title='Predicted profiles + astrometry correction (spectrally binned)', y_max=350, y_min=0.25)
-
-#%%
-if 'fitted' in model_cache.stem:
-    prefix = 'fitted'
-elif 'predicted' in model_cache.stem:
-    prefix = 'predicted'
-
-if   prefix == 'fitted':
-    plt.savefig(data_folder / f"plots/profile_fitted_{ob.model_type}_{cube_path.stem}.pdf", dpi=300)
-elif prefix == 'predicted':
-    plt.savefig(data_folder / f"plots/profile_predicted_{ob.model_type}_{cube_path.stem}.pdf", dpi=300)
+print("Median MUSE / HST flux per HST brightness quintile, relative to the brightest:")
+print(pd.DataFrame(rows, index=['brightest', '2nd', '3rd', '4th', 'faintest', 'sources without flux, [%]']).T.round(2).to_string())
 
 #%%
-# _, PSFs, _ = ob.simulate_sparse(x=None, src_subset=None, return_PSFs=True)
-# PSF_mean = PSFs.mean(dim=0).cpu().numpy()
+ob.DisplaySimulation(plot_profiles=False)
+
+PlotSourcesProfiles(data_img, field_disentangled, ob.sources.table, show=False, radius=16, title=f'{mode.capitalize()} profiles + astrometry correction (spectrally binned)', y_max=350, y_min=0.25)
 
 #%%
-Strehls_per_λ = ob.PSF_model.ComputeStrehl()
-plt.title('Strehl ratio vs. λ (for the 1st source)')
-plt.plot(ob.λ_sparse, 100.0 * Strehls_per_λ.flatten().cpu())
-plt.ylabel('Strehl ratio, [%]')
-plt.xlabel('Wavelength, [nm]')
-plt.grid()
-plt.show()
+prefix = mode # 'predicted' or 'fitted': names the plots and the error report below
+
+plt.savefig(data_folder / f"plots/profile_{prefix}_{ob.model_type}_{cube_path.stem}.pdf", dpi=300)
+
+#%%
+ob.PlotStrehlRatio()
 
 
 #%%
@@ -512,102 +393,45 @@ fig.colorbar(im2, ax=axes, shrink=0.7)
 plt.show()
 
 
-
 #%%
+# The full spectrum: the PSFs of every slice of the cube (or one in λ_stride), the spectra of the sources and the background per
+# slice, solved as for the sparse wavelengths
 import time
 
 if torch.cuda.is_available(): torch.cuda.synchronize()
 t_start = time.perf_counter()
 
-simulated_full = ob.SimulateField(full_spectrum=True, N_λ_per_batch=100, disentangle_spectra=False, force_cpu=False)
+simulated_full = ob.SimulateField(full_spectrum=True, N_λ_per_batch=100, background='median')
 
 if torch.cuda.is_available(): torch.cuda.synchronize()  # wait for async GPU kernels before stopping the clock
 print(f"SimulateField (full spectrum) runtime: {time.perf_counter() - t_start:.3f} s")
 
-#%% Plot multispectral cubes as RGB images
-from tools.multisources import DisplaySpectralCube
+# The background of the full spectrum averaged over the bins of the sparse wavelengths: it must agree with the sparse one
+bg_table['background (full, bin average)'] = [ob.background_full[start:end].mean().item() for start, end in ob.bins_sparse]
+print(bg_table.T.round(2).to_string())
 
-# Mapping MUSE spectral range to visible spectrum range for RGB conversion
-color_kwargs ={
-    'cmap'       :  None, # RGB rendering
-    'saturation' :  2.0,
-    'contrast'   :  1.75,
-    'wb_shift'   : -0.3,
-    'mg_shift'   :  0.15,
-    'vmin'       :  1000,
-    'vmax'       :  4*7.5e6,
-    'show'       :  False
-}
-
-model_full = simulated_full[ob.ROI_plot] + ob.background_full.view(-1, 1, 1).numpy()
-data_full  = ob.cube_full[ob.ROI_plot]
-diff_full  = np.abs(model_full - data_full)
-
-_ = DisplaySpectralCube( model_full, title="Model (full spectrum)", **color_kwargs )
-# plt.savefig(data_folder / f"plots/model_full_{ob.model_type}_{cube_path.stem}.pdf", dpi=300)
-
-_ = DisplaySpectralCube( data_full, title="Data (full spectrum)", **color_kwargs )
-# plt.savefig(data_folder / f"plots/data_full_{ob.model_type}_{cube_path.stem}.pdf", dpi=300)
-
-_ = DisplaySpectralCube( diff_full, title="Difference", **color_kwargs )
-# plt.savefig(data_folder / f"plots/diff_full_{ob.model_type}_{cube_path.stem}.pdf", dpi=300)
-
-# del model_full, data_full, diff_full
-# torch.cuda.empty_cache()
+#%% Data, model and residual of the full spectrum as RGB images, with the radial profiles of the sources
+ob.DisplaySimulation(full_spectrum=True, plot_profiles=True)
 
 #%%
-PlotSourcesProfiles(
-    data_full - ob.background_full.view(-1, 1, 1).numpy(),
-    simulated_full,
-    ob.sources.table,
-    radius=16,
-    title='Radial profiles',
-    y_max=350,
-    y_min=0.25
-)
+# Spectra of the sources against HST
+spectra_full   = ob.GetSpectra(spectral='full')   # [N_λ] x [N_src]: total fluxes per slice of the cube
+spectra_sparse = ob.GetSpectra(spectral='sparse')
 
-#%%
-# Compute HST spectra for each source
-N_src    = ob.N_src
-λ_full   = np.asarray(ob.λ_full)
-λ_sparse = np.asarray(ob.λ_sparse).ravel()
-
+HST_weights = {'F435W': 1.0, 'F606W': 1.0, 'F625W': 0.93, 'F658N': 0.82, 'F814W': 1.0} # empirical multipliers per band, times 2.35
 # Sparse slices are bin sums renormalized to bin averages by Δλ_full / Δλ_sparse = 1 / (channels per bin)
-flux_λ_norm = torch.tensor(1.0 / np.diff(ob.bins_sparse, axis=1).ravel(), dtype=torch.float32)
+flux_λ_norm = 1.0 / np.median(np.diff(ob.bins_sparse, axis=1))
 
-src_spectra_full   = ob.GetSpectra().to_numpy().T # [N_src, N_λ]: disentangled spectra if available, crude PSF-core estimate otherwise
-src_spectra_sparse = ob.sources.spectra_sparse_true if ob.sources.spectra_sparse_true is not None else ob.sources.spectra_sparse
+HST_bands = [band for band in HST_weights if band in sources_df.columns] # some catalogs lack a band
+λ_HST = np.array([float(band[1:-1]) for band in HST_bands]) # [nm]
+spectra_HST = sources_df.loc[ob.sources_table.loc[spectra_full.columns, 'HST ID'], HST_bands].to_numpy() * np.array([HST_weights[band] for band in HST_bands]) * 2.35 * flux_λ_norm
 
-HST_weights = np.array([1.0, 1.0, 0.93, 0.82, 1.0])[None, ...] * 2.35  # empirical multiplier
-src_spectra_HST = sources_df.copy().drop(columns=['x, [asec]', 'y, [asec]', 'flux (total, normalized)']).loc[sources.index]
-λ_HST = np.array([float(col[1:-1]) for col in src_spectra_HST.columns]) # [nm]
-src_spectra_HST = src_spectra_HST.to_numpy() * HST_weights * flux_λ_norm.median().item()
-
-
-# Generate as many random colors as N_src
-colors = []
-for _ in range(N_src):
-    r = random.random()
-    g = random.random()
-    b = random.random()
-    colors.append(f'#{int(r*255):02x}{int(g*255):02x}{int(b*255):02x}')
-colors[:10] = ['blue', 'orange', 'green', 'red', 'purple', 'brown', 'pink', 'gray', 'olive', 'cyan']
-
-# Plot spectra for NFM and HST
 plt.figure(figsize=(6, 4))
-# for i_src in range(N_src):
-for i_src in range(130, 137):
-    # Full MUSE spectrum (in true units)
-    plt.plot(λ_full, src_spectra_full[i_src], linewidth=0.25, alpha=0.2, color=colors[i_src])
-    
-    # Sparse and renormalized NFM spectrum
-    plt.scatter(λ_sparse, src_spectra_sparse[i_src].cpu().numpy(), color=colors[i_src], marker='o', s=30, alpha=0.8)
-    # plt.plot(λ_sparse.cpu().numpy(), src_spectra_sparse[i_src].cpu().numpy(), linestyle='--', linewidth=0.5, alpha=1, color=colors[i_src])
-    
-    # Renormalized and corrected HST spectrum
-    # plt.scatter(λ_HST, src_spectra_HST[i_src], color=colors[i_src], marker='+', s=30, alpha=0.8)
-    plt.plot(   λ_HST, src_spectra_HST[i_src], linewidth=0.25, alpha=1, color=colors[i_src])
-
+for i_src, color in zip(range(130, 137), plt.cm.tab10.colors):
+    ID = spectra_full.columns[i_src]
+    plt.plot(spectra_full.index, spectra_full[ID], linewidth=0.25, alpha=0.2, color=color)         # full MUSE spectrum
+    plt.scatter(spectra_sparse.index, spectra_sparse[ID], color=color, marker='o', s=30, alpha=0.8) # sparse wavelengths
+    plt.plot(λ_HST, spectra_HST[i_src], linewidth=0.25, alpha=1, color=color)                       # renormalized HST fluxes
 
 plt.xlabel('Wavelength, [nm]')
 plt.ylabel(r'Flux, [ $10^{-20} \frac{erg} {s \, \cdot \, cm^2 \, \cdot \, Å} ]$')
@@ -617,170 +441,3 @@ plt.tight_layout()
 # plt.yscale('log')
 # plt.ylim(1e2, None)
 plt.show()
-
-
-#%%
-# Create a parameter initialization for inputs_manager_objs
-x0 = individual_inputs.stack()
-
-# Convert to PyTorch parameters for optimization
-x0_param = nn.Parameter(x0.clone(), requires_grad=True)
-
-# Create Adam optimizer
-optimizer = optim.Adam([x0_param], lr=1e-3)
-
-# Hyperparameters for optimization
-num_epochs = 30
-accumulation_steps = len(tiles)  # Accumulate gradients over all tiles
-log_interval = 5
-
-# Progress tracking
-losses = []
-
-# Main optimization loop
-for epoch in range(num_epochs):
-    epoch_loss = 0.0
-    optimizer.zero_grad()  # Zero gradients at the beginning of each epoch
-
-    # Process each tile with gradient accumulation
-    for tile_idx, tile in enumerate(tqdm(tiles, desc=f"Epoch {epoch+1}/{num_epochs}")):
-        # Extract tile boundaries
-        x_range, y_range = tile['x_range'], tile['y_range']
-
-        # Select sources relevant to this tile
-        source_indices = select_sources_in_tile(
-            sources,
-            proximity_table,
-            x_range, y_range,
-            d_offset=30,
-            N=min(N_batch, N_src)
-        )
-
-        if len(source_indices) == 0:
-            continue  # Skip empty tiles
-
-        # Get tile data
-        tile_data = cube_sparse[:, y_range[0]:y_range[1], x_range[0]:x_range[1]]
-
-        # Prepare empty image for this tile
-        tile_empty = torch.zeros([N_wvl, y_range[1]-y_range[0], x_range[1]-x_range[0]], device=default_device)
-
-        # Forward pass - create model for this batch of sources
-        PSFs_fit = []
-        for i, src_idx in enumerate(source_indices):
-            # Get parameters for this source
-            src_params = x0_param[src_idx].unsqueeze(0)
-            dxdy_inp = individual_inputs.unstack(src_params, update=False)
-
-            # Extend dx and dy for all wavelengths
-            dxdy_inp['dx'] = dxdy_inp['dx'].repeat(1, N_wvl)
-            dxdy_inp['dy'] = dxdy_inp['dy'].repeat(1, N_wvl)
-
-            # Set source directions
-            dxdy_inp['src_dirs_x'] = dxdy_inp['src_dirs_x'][0].unsqueeze(0)
-            dxdy_inp['src_dirs_y'] = dxdy_inp['src_dirs_y'][0].unsqueeze(0)
-
-            # Generate PSF
-            psf = model(pred_inputs | dxdy_inp)
-
-            # Apply normalization
-            flux_norm = norm_factors[src_idx]
-            PSFs_fit.append(psf.squeeze() * flux_norm)
-
-        # Add all PSFs to the tile
-        local_tile_coords = [local_coords[idx] - torch.tensor([x_range[0], y_range[0]], device=default_device) for idx in source_indices]
-        model_tile = add_ROIs(tile_empty, PSFs_fit, local_tile_coords, [global_coords[idx] for idx in source_indices])
-
-        # Calculate loss for this tile
-        tile_loss = F.smooth_l1_loss(tile_data, model_tile, reduction='sum')
-
-        # Normalize loss by tile size and accumulate
-        normalized_loss = tile_loss / (tile_data.shape[0] * tile_data.shape[1] * tile_data.shape[2])
-        normalized_loss = normalized_loss / accumulation_steps  # Scale by accumulation steps
-        normalized_loss.backward()
-
-        # Track loss
-        epoch_loss += normalized_loss.item()
-
-        # Clear cache to save memory
-        torch.cuda.empty_cache()
-
-    # Update weights
-    optimizer.step()
-
-    # Record average loss
-    avg_loss = epoch_loss / len(tiles)
-    losses.append(avg_loss)
-
-    # Print progress
-    if (epoch + 1) % log_interval == 0:
-        print(f"Epoch {epoch+1}/{num_epochs}, Loss: {avg_loss:.6f}")
-
-    # Adaptive learning rate - reduce if loss plateaus
-    if epoch > 10 and losses[-1] > 0.98 * losses[-2]:
-        for param_group in optimizer.param_groups:
-            param_group['lr'] *= 0.8
-            print(f"Reducing learning rate to {param_group['lr']:.6f}")
-
-# Update the inputs_manager_objs with optimized parameters
-with torch.no_grad():
-    for i in range(N_src):
-        src_params = individual_inputs.unstack(x0_param[i].unsqueeze(0), update=False)
-        individual_inputs['dx'][i] = src_params['dx'].flatten()
-        individual_inputs['dy'][i] = src_params['dy'].flatten()
-        individual_inputs['F_norm'][i] = src_params['F_norm'].flatten()
-
-# Plot the loss curve
-plt.figure(figsize=(10, 5))
-plt.plot(losses)
-plt.title('Optimization Loss')
-plt.xlabel('Epoch')
-plt.ylabel('Loss')
-plt.grid(True)
-plt.show()
-
-# Generate final model with optimized parameters
-with torch.no_grad():
-    # Use the tiled approach for the final model to save memory
-    model_sparse_optimized = torch.zeros_like(cube_sparse, device=default_device)
-
-    for tile in tqdm(tiles, desc="Generating final model"):
-        x_range, y_range = tile['x_range'], tile['y_range']
-        source_indices = select_sources_in_tile(
-            sources, proximity_table, x_range, y_range, d_offset=30, N=min(N_batch, N_src)
-        )
-
-        if len(source_indices) == 0:
-            continue
-
-        tile_empty = torch.zeros([N_wvl, y_range[1]-y_range[0], x_range[1]-x_range[0]], device=default_device)
-        PSFs_fit = []
-
-        for src_idx in source_indices:
-            # Get optimized parameters
-            dxdy_inp = individual_inputs.unstack(x0_param[src_idx].unsqueeze(0), update=False)
-            dxdy_inp['dx'] = dxdy_inp['dx'].repeat(1, N_wvl)
-            dxdy_inp['dy'] = dxdy_inp['dy'].repeat(1, N_wvl)
-            dxdy_inp['src_dirs_x'] = dxdy_inp['src_dirs_x'][0].unsqueeze(0)
-            dxdy_inp['src_dirs_y'] = dxdy_inp['src_dirs_y'][0].unsqueeze(0)
-
-            # Generate PSF with optimized parameters
-            psf = model(pred_inputs | dxdy_inp)
-            flux_norm = norm_factors[src_idx] * dxdy_inp['F_norm'][0]
-            PSFs_fit.append(psf.squeeze() * flux_norm)
-
-        # Add all PSFs to the tile
-        local_tile_coords = [local_coords[idx] - torch.tensor([x_range[0], y_range[0]], device=default_device) for idx in source_indices]
-        model_tile = add_ROIs(tile_empty, PSFs_fit, local_tile_coords, [global_coords[idx] for idx in source_indices])
-
-        # Add to final model
-        model_sparse_optimized[:, y_range[0]:y_range[1], x_range[0]:x_range[1]] = model_tile
-
-        # Clear cache to save memory
-        torch.cuda.empty_cache()
-
-# Visualize the optimized model
-VisualizeSources(cube_sparse, model_sparse_optimized, norm=norm_field, mask=valid_mask)
-PlotSourcesProfiles(cube_sparse, model_sparse_optimized, sources, radius=16, title='Optimized PSFs')
-
-
