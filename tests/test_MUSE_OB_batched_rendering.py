@@ -14,9 +14,14 @@ Checked:
   - full spectrum: PSFModelNFM.SimulateSpectralRange(Interpolated) with several sources per call (src_batch_size) gives the PSFs of
     one source per call, and MUSEObservation reduces the sources per call to fit a memory limit; simulate_full gives the same field
     when it is called again (it used to add to the previous one);
+  - disentangling (disentangle_flux on the normal equations of the fit, accumulated over bands of the field): the linear solver
+    against a float64 least-squares fit with the matrix of the field (pixel weights, a crop, a fixed background, a regularization
+    towards a prior); the equations do not depend on the bands; the non-linear solver gives non-negative spectra at a χ² not above
+    the clipped linear ones; a wavelength without valid pixels gets zero fluxes; the memory stays far below the matrix of the field;
+    the full spectrum under a memory limit gives the same spectra within the limit;
   - PSFModelNFM.SetWavelengths no longer takes a view of the current wavelengths for the current ones.
 
-Needs the ω Cen data of project_config.json (see tests/omega_cen_prediction.py) and ~12 GB of GPU memory, ~2 min.
+Needs the ω Cen data of project_config.json (see tests/omega_cen_prediction.py) and ~12 GB of GPU memory, ~3 min.
 Run:  python tests/test_MUSE_OB_batched_rendering.py [--device cuda:0]
 """
 import argparse
@@ -33,7 +38,8 @@ import torch
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 
 from tests.omega_cen_prediction import load_observation
-from tools.batched_rendering import BatchedField, GB
+import tools.batched_rendering as batching
+from tools.batched_rendering import BatchedField, GB, normal_equations
 from tools.multisources import add_ROIs
 
 CUBE  = 'DATACUBEFINALexpcombine_20200224T050448_7388e773.fits'
@@ -294,6 +300,95 @@ def main():
     check("simulate_full: the same field when called again, the one of simulate_range over the whole spectrum",
           rel(again, first) < 1e-6 and rel(in_range, first) < 1e-6, f"rel. differences {rel(again, first):.1e}, {rel(in_range, first):.1e}")
     del first, again, in_range
+
+    # ---------------------------------------------------------------- disentangling on the normal equations
+    with torch.no_grad():
+        PSFs = BatchedField(ob).render(return_PSFs=True)[1] * ob._unit_flux_factor(full=False).view(1, -1, 1, 1)
+    srcs, data = ob.sources.select(None), ob.cube_sparse
+    (H, W), N_λ, N = data.shape[-2:], ob.N_wvl, ob.N_src
+    g = torch.Generator().manual_seed(0)
+    masked = (torch.rand(N_λ, H, W, generator=g) > 0.05).to(data) # chromatic weights: 5 % of the pixels masked out
+    crop   = (slice(H // 6, H - H // 8), slice(W // 8, W - W // 6))
+    bg_fix = torch.linspace(3.0, 8.0, N_λ, device=device)
+    prior  = (torch.rand(N_λ, N, generator=g) * 50).to(data)
+    in_crop = torch.zeros(H, W, device=device)
+    in_crop[crop] = 1.0
+
+    def dense_solution(weights=None, fixed_bg=None, flux_reg=0.0, prior=None):
+        """ The least-squares fit with the matrix of the field A (one image of the field per source and wavelength), in float64 """
+        A = torch.stack([add_ROIs(torch.zeros_like(data), PSFs[k:k + 1], srcs.slices_local[k:k + 1], srcs.slices_global[k:k + 1])
+                         for k in range(N)], dim=-1).flatten(1, 2).double() # [N_λ, pixels, N_src]
+        y = data.flatten(1).double().unsqueeze(-1)
+        if fixed_bg is None:
+            A = torch.cat([A, torch.ones_like(A[..., :1])], dim=-1)
+        else:
+            y = y - fixed_bg.double().view(-1, 1, 1)
+        if weights is not None:
+            sqrt_w = weights.expand_as(data).flatten(1).double().sqrt().unsqueeze(-1)
+            A, y = A * sqrt_w, y * sqrt_w
+        if flux_reg > 0: # rows √r·(spectrum − prior)
+            rows = flux_reg**0.5 * torch.eye(N, A.shape[-1], dtype=A.dtype, device=device).expand(N_λ, -1, -1)
+            A, y = torch.cat([A, rows], dim=1), torch.cat([y, flux_reg**0.5 * prior.double().unsqueeze(-1)], dim=1)
+        u = torch.linalg.lstsq(A, y).solution[..., 0]
+        return u[:, :N].clamp(min=0), (u[:, -1] if fixed_bg is None else fixed_bg), A.numel() * 4 / GB
+
+    for name, kwargs, reference in (
+        ('chromatic pixel weights and a crop',          dict(pixel_weights=masked, field_crop=crop), dense_solution(masked * in_crop)),
+        ('a fixed background, regularized to a prior',  dict(fixed_bg=bg_fix, flux_reg=1e-3, flux_prior=prior), dense_solution(None, bg_fix, 1e-3, prior)),
+    ):
+        field, spectrum, bg = ob.disentangle_flux(srcs, PSFs, data, solver='linear', **kwargs)
+        rendered = add_ROIs(torch.zeros_like(data), PSFs * spectrum.T.view(N, N_λ, 1, 1), srcs.slices_local, srcs.slices_global) + bg.view(-1, 1, 1)
+        errors = rel(spectrum, reference[0]), rel(bg, reference[1]), rel(field, rendered)
+        check(f"disentangling, linear solver with {name}: the float64 fit with the matrix of the field", max(errors) < 1e-5,
+              f"rel. errors: spectra {errors[0]:.1e}, background {errors[1]:.1e}, field against its rendering {errors[2]:.1e}")
+
+    G, b, c = normal_equations(PSFs, srcs, data, masked)
+    errors, rows_default = [], batching.BAND_ROWS
+    try:
+        for rows, limit in ((5, None), (H, None), (rows_default, torch.cuda.memory_allocated(device) / GB + 1e6 / GB if cuda else 1e6 / GB)):
+            batching.BAND_ROWS = rows # the limit leaves under 1 MB: bands of one row, of fewer wavelengths than N_λ
+            errors += [max(rel(G_, G), rel(b_, b)) for G_, b_, _ in [normal_equations(PSFs, srcs, data, masked, memory_limit=limit)]]
+    finally:
+        batching.BAND_ROWS = rows_default
+    A_GB = reference[2]
+    check("normal equations: the same in bands of 5 rows, in one band and in bands of a row of a few wavelengths", max(errors) < 1e-10,
+          'rel. differences ' + ', '.join(f'{e:.1e}' for e in errors))
+
+    χ2 = lambda field: float((field - data).double().pow(2).sum())
+    linear    = ob.disentangle_flux(srcs, PSFs, data, solver='linear')
+    nonlinear = ob.disentangle_flux(srcs, PSFs, data, solver='nonlinear', flux_reg=1e-7)
+    check("disentangling, non-linear solver: non-negative spectra, χ² not above the one of the clipped linear spectra",
+          bool((nonlinear[1] >= 0).all()) and χ2(nonlinear[0]) <= χ2(linear[0]) * (1 + 1e-6),
+          f"χ² ratio {χ2(nonlinear[0]) / χ2(linear[0]):.6f}, {int((linear[1] == 0).sum())} of {linear[1].numel()} linear fluxes clipped at 0")
+
+    no_pixels = torch.ones(N_λ, H, W, device=device)
+    no_pixels[2] = 0.0
+    spectrum = ob.disentangle_flux(srcs, PSFs, data, solver='linear', pixel_weights=no_pixels)[1]
+    others   = [i for i in range(N_λ) if i != 2]
+    check("disentangling: zero fluxes at a wavelength without valid pixels, the other wavelengths unchanged",
+          bool(torch.isfinite(spectrum).all()) and float(spectrum[2].abs().max()) == 0.0 and rel(spectrum[others], linear[1][others]) < 1e-6,
+          f"rel. difference of the others {rel(spectrum[others], linear[1][others]):.1e}")
+
+    if cuda:
+        _, peak = peak_memory(lambda: ob.disentangle_flux(srcs, PSFs, data, solver='nonlinear', flux_reg=1e-7), device)
+        check("disentangling: memory far below the matrix of the field", peak - torch.cuda.memory_allocated(device) / GB < 0.5 * A_GB,
+              f"+{peak - torch.cuda.memory_allocated(device) / GB:.3f} GB, the matrix: {A_GB:.3f} GB (float32)")
+    del PSFs, G, b, linear, nonlinear, reference
+
+    # ---------------------------------------------------------------- disentangling of the full spectrum under a memory limit
+    if cuda:
+        ob.SimulateField(full_spectrum=True, λ_stride=27)
+        spectra_ref, bg_ref = ob.sources.spectra_full_true.clone(), ob.background_full.clone()
+        gc.collect(); torch.cuda.empty_cache()
+        ob.memory_limit = torch.cuda.memory_allocated(device) / GB + 0.75
+        try:
+            _, peak = peak_memory(lambda: ob.SimulateField(full_spectrum=True, λ_stride=27), device)
+            errors  = rel(ob.sources.spectra_full_true, spectra_ref), rel(ob.background_full, bg_ref)
+            check(f"full-spectrum disentangling of {N} sources under a memory limit: same spectra and background, peak under the limit",
+                  peak < ob.memory_limit and max(errors) < 1e-5, f"limit {ob.memory_limit:.2f} GB, peak {peak:.2f} GB, rel. differences "
+                  f"{errors[0]:.1e}, {errors[1]:.1e}")
+        finally:
+            ob.memory_limit = None
 
     # ---------------------------------------------------------------- SetWavelengths
     λ = model.λ_sim

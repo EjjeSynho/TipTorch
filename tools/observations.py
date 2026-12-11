@@ -41,14 +41,13 @@ from tools.multisources import (
     SourcesSubset,
     DetectSources,
     DisplaySpectralCube,
-    add_ROIs_separately,
     ExtractSourceImages,
     ROI_from_valid_mask,
     PlotSourcesProfiles,
     extract_ROIs,
     add_ROIs
 )
-from tools.batched_rendering import BatchedField, plan_spectral_batches
+from tools.batched_rendering import BatchedField, available_memory, normal_equations, plan_spectral_batches
 
 
 @dataclass
@@ -2344,8 +2343,8 @@ class MUSEObservation:
 
         The sources are simulated in batches that fit in memory_limit (None: what is free on the device), with the same result;
         N_src_per_batch sets the sources per batch instead (for the full spectrum: without disentangling only), N_λ_per_batch the
-        wavelength slices per batch of the full spectrum (None = self.λ_batch_size). The disentangling itself is not batched over the
-        sources: it builds one image of the field per source and wavelength of a batch.
+        wavelength slices per batch of the full spectrum (None = self.λ_batch_size; fewer when the PSFs of all the sources at that
+        many slices do not fit). The disentangling stays within the memory limit too (see disentangle_flux).
         '''
         self._ensure_model()
 
@@ -2421,6 +2420,7 @@ class MUSEObservation:
                     solver='nonlinear',
                     fixed_bg=self.bg_prior,
                     flux_reg=1e-7,
+                    memory_limit=self.memory_limit,
                 )#,
                     # grad_clip = 0.5,
                     # field_crop=self.ROI_plot,
@@ -2914,7 +2914,7 @@ class MUSEObservation:
         PSFs,
         data_cube,
         solver           = 'linear',  # 'linear' | 'nonlinear'
-        rcond            = 1e-2,
+        rcond            = None,      # not used: kept for the calls that pass it (it only acted on the CPU)
         n_iter           = 1000,
         lr               = 1e-2,
         init_from_lstsq  = True,
@@ -2928,18 +2928,22 @@ class MUSEObservation:
         flux_reg         = 0.0,    # L2 regularization weight on spectrum, relative to the sum of squared residuals (both solvers); prevents blowup from collinear/overlapping PSFs
         flux_prior       = None,   # [N_wvl, N_src] prior target for spectrum regularization; if None, regularizes towards zero
         pixel_weights    = None,   # Optional per-pixel weights for the data term, [H, W] or chromatic [N_wvl, H, W]; e.g. to mask out (0) or down-weight broken pixels
+        memory_limit     = None,   # [GB] cap on the memory of the process on the device (see MUSEObservation.memory_limit); None: what is free
     ):
         """
-        Does spectral disentangling of the sources in the field by solving a linear system of equations. The PSFs are assumed to be known and fixed.
-        In essence, reconstructs spectral cube by solving  P @ spectrum + bg ≈ I_data.
-        Can do this with a single linear least-squares solve or with an iterative non-linear optimization
-        enforcing non-negativity on the spectra and optionally on the background as well.
+        Does spectral disentangling of the sources in the field: per wavelength, solves the fluxes of the sources and a constant
+        background from  Σ_k flux_k · PSF_k + bg ≈ I_data  in the least-squares sense. The PSFs are assumed to be known and fixed.
+        Can do this with a single linear solve or with an iterative non-linear optimization enforcing non-negativity on the
+        spectra and optionally on the background as well.
 
-        pixel_weights, if provided, weights each pixel's contribution to the solve (weighted
-        least-squares for the linear solver, weighted data loss for the nonlinear one), e.g. to
-        mask out (weight 0) or down-weight broken/untrustworthy pixels. It can be shared across
-        all wavelengths ([H, W]) or chromatic ([N_wvl, H, W], matching data_cube). It only affects
-        the fit, not the rendered I_sim.
+        Both solvers work on the normal equations of the fit (tools.batched_rendering.normal_equations), which are accumulated over
+        bands of the field within the memory limit: the memory is the one of the PSF stamps, whatever the number of sources.
+        A wavelength whose equations are singular (e.g. a source without valid pixels) gets the minimum-norm solution.
+
+        pixel_weights, if provided, weights each pixel's contribution to the solve (weighted least-squares for the linear solver,
+        weighted data loss for the nonlinear one), e.g. to mask out (weight 0) or down-weight broken/untrustworthy pixels. It can
+        be shared across all wavelengths ([H, W]) or chromatic ([N_wvl, H, W], matching data_cube). field_crop zeroes the weights
+        outside of it. Both only affect the fit, not the rendered I_sim.
 
         Returns
         -------
@@ -2947,14 +2951,10 @@ class MUSEObservation:
         spectrum : torch.Tensor  [N_wvl, N_src]
         bg       : torch.Tensor  [N_wvl]
         """
-        N_src  = PSFs.shape[0]
-        N_wvl  = PSFs.shape[1]
+        N_src, N_wvl = PSFs.shape[:2]
         device = preferred_device if preferred_device is not None else PSFs.device
         dtype  = PSFs.dtype
         solver = solver.lower().replace('_', '')
-
-        PSFs = PSFs.to(device=device, dtype=dtype)
-        data_cube = (data_cube if isinstance(data_cube, torch.Tensor) else torch.tensor(data_cube)).to(device=device, dtype=dtype)
 
         def _sanitize(x, name):
             if torch.isfinite(x).all(): return x
@@ -2962,180 +2962,114 @@ class MUSEObservation:
             if nan_policy == "zero" : return torch.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
             raise ValueError("nan_policy must be 'zero' or 'raise'.")
 
-        # Store original field dimensions for full-size output rendering
-        H_out, W_out = data_cube.shape[-2], data_cube.shape[-1]
+        def _tensor(x, name):
+            return _sanitize((x if isinstance(x, torch.Tensor) else torch.tensor(x)).to(device=device, dtype=dtype), name)
 
-        # Optional per-pixel (optionally chromatic) weighting for the data term, e.g. to mask out
-        # or down-weight broken pixels. Broadcast to [N_wvl, H_out, W_out]: a 2-D map [H, W] applies
-        # the same weights at every wavelength, a 3-D map [N_wvl, H, W] allows chromatic weighting.
+        PSFs, data_cube = _tensor(PSFs, "PSFs"), _tensor(data_cube, "Data")
+        H, W = data_cube.shape[-2:]
+
+        # Weights of the pixels in the fit [N_wvl, H, W], None = 1: pixel_weights (a 2-D map [H, W] applies at every wavelength),
+        # zero outside of field_crop
+        weights = None
         if pixel_weights is not None:
-            pixel_weights = pixel_weights if isinstance(pixel_weights, torch.Tensor) else torch.tensor(pixel_weights)
-            pixel_weights = pixel_weights.to(device=device, dtype=dtype)
-            
-            if pixel_weights.ndim == 2:
-                pixel_weights = pixel_weights.unsqueeze(0).expand(N_wvl, -1, -1)
-            elif pixel_weights.ndim != 3:
-                raise ValueError(f"pixel_weights must be 2-D [H, W] or 3-D [N_wvl, H, W], got shape {tuple(pixel_weights.shape)}")
-            if pixel_weights.shape[-2:] != (H_out, W_out):
-                raise ValueError(f"pixel_weights spatial shape {tuple(pixel_weights.shape[-2:])} must match data_cube's {(H_out, W_out)}")
-            
-            pixel_weights = _sanitize(pixel_weights, "pixel_weights").clamp_min(0).contiguous()
+            weights = _tensor(pixel_weights, "pixel_weights").clamp_min(0)
+            if weights.ndim not in (2, 3):
+                raise ValueError(f"pixel_weights must be 2-D [H, W] or 3-D [N_wvl, H, W], got shape {tuple(weights.shape)}")
+            if weights.shape[-2:] != (H, W):
+                raise ValueError(f"pixel_weights spatial shape {tuple(weights.shape[-2:])} must match data_cube's {(H, W)}")
+        if field_crop is not None:
+            inside = torch.zeros(H, W, device=device, dtype=dtype)
+            inside[field_crop[-2], field_crop[-1]] = 1.0
+            weights = inside if weights is None else weights * inside
+        if weights is not None:
+            weights = weights.expand(N_wvl, H, W)
 
         # Optional fixed per-wavelength background. When provided, skips bg solving
         if fixed_bg is not None:
-            fixed_bg = fixed_bg if isinstance(fixed_bg, torch.Tensor) else torch.tensor(fixed_bg)
-            fixed_bg = fixed_bg.to(device=device, dtype=dtype)
-            
+            fixed_bg = _tensor(fixed_bg, "fixed_bg")
             if fixed_bg.numel() == 1:
                 fixed_bg = fixed_bg.reshape(1).repeat(N_wvl)
-            elif fixed_bg.numel() == N_wvl:
-                fixed_bg = fixed_bg.reshape(N_wvl)
-            else:
-                if fixed_bg.shape[0] != N_wvl:
-                    raise ValueError(f"fixed_bg first dimension must be N_wvl={N_wvl}, got shape {tuple(fixed_bg.shape)}")
-                fixed_bg = fixed_bg.view(N_wvl, -1).mean(dim=-1)
-            
-            fixed_bg = fixed_bg.contiguous()  # [N_wvl]
-            fixed_bg = _sanitize(fixed_bg, "fixed_bg")
+            elif fixed_bg.shape[0] != N_wvl:
+                raise ValueError(f"fixed_bg first dimension must be N_wvl={N_wvl}, got shape {tuple(fixed_bg.shape)}")
+            fixed_bg = fixed_bg.reshape(N_wvl, -1).mean(dim=-1).double() # [N_wvl]
 
-        # Scatter PSFs onto the field canvas -> design matrix P
+        # The χ² of the fit per wavelength as a quadratic form of the unknowns u, uᵀ·M·u − 2·rhsᵀ·u + const, in float64.
+        # u = (spectrum, bg), or the spectrum alone when the background is fixed: it is then subtracted from the data.
         with torch.no_grad():
-            PSFs_ = PSFs if solver == 'linear' else _sanitize(PSFs, "PSFs")
-            canvas = torch.zeros_like(data_cube, device=device, dtype=dtype)
-            srcs_stack = add_ROIs_separately(canvas, PSFs_, srcs.slices_local, srcs.slices_global)
-            del canvas, PSFs_
+            M, rhs, const = normal_equations(PSFs, srcs, data_cube, weights, memory_limit)
+            loss_norm = M[:, -1, -1].sum().clamp_min(torch.finfo(dtype).eps) # total weight of the fitted pixels
+            if fixed_bg is not None:
+                const = const - 2 * fixed_bg * rhs[:, -1] + fixed_bg.pow(2) * M[:, -1, -1]
+                rhs   = rhs[:, :-1] - fixed_bg.view(-1, 1) * M[:, :-1, -1]
+                M     = M[:, :-1, :-1]
 
-            # When a crop is provided, restrict the solve to that sub-region but keep
-            # the full-field P_full so that I_sim is always rendered at original resolution.
-            if field_crop is not None:
-                slice_y, slice_x = field_crop[-2], field_crop[-1]
-                P_full = srcs_stack.view(N_src, N_wvl, -1).permute(1, 2, 0).contiguous()           # [N_wvl, H*W, N_src]
-                P      = srcs_stack[:, :, slice_y, slice_x].contiguous().view(N_src, N_wvl, -1).permute(1, 2, 0).contiguous()
-                I_data = data_cube[:, slice_y, slice_x].contiguous().view(N_wvl, -1, 1)
-                W_data = pixel_weights[:, slice_y, slice_x].contiguous().view(N_wvl, -1, 1) if pixel_weights is not None else None
-            else:
-                P      = srcs_stack.view(N_src, N_wvl, -1).permute(1, 2, 0).contiguous()  # [N_wvl, pixels, N_src]
-                I_data = data_cube.view(N_wvl, -1, 1)                                      # [N_wvl, pixels, 1]
-                P_full = P
-                W_data = pixel_weights.view(N_wvl, -1, 1) if pixel_weights is not None else None
-            del srcs_stack
+            # Tikhonov regularization of the spectrum towards the prior: + flux_reg · |spectrum − prior|². The background is not penalized
+            if flux_reg > 0:
+                prior = torch.zeros_like(rhs[:, :N_src]) if flux_prior is None else flux_prior.to(rhs)
+                M[:, :N_src, :N_src] += flux_reg * torch.eye(N_src, device=device, dtype=M.dtype)
+                rhs[:, :N_src]       += flux_reg * prior
+                const = const + flux_reg * prior.pow(2).sum(dim=-1)
 
-            if solver == 'nonlinear':
-                P      = _sanitize(P, "Simulated PSFs")
-                I_data = _sanitize(I_data, "Data")
-                if field_crop is not None:
-                    P_full = _sanitize(P_full, "Simulated PSFs (full)")
+        def _least_squares():
+            """ The minimum of the χ²: M·u = rhs """
+            L, info = torch.linalg.cholesky_ex(M)
+            u = torch.cholesky_solve(rhs.unsqueeze(-1), L).squeeze(-1)
+            singular = info != 0
+            if singular.any(): # minimum-norm solution
+                u[singular] = torch.linalg.lstsq(M[singular].cpu(), rhs[singular].unsqueeze(-1).cpu(), driver='gelsd').solution.squeeze(-1).to(u)
+            return _sanitize(u, "least-squares solution")
 
-        N_wvl, N_pix, N_src = P.shape
+        def _split(u):
+            """ u -> spectrum [N_wvl, N_src] (non-negative), bg [N_wvl] """
+            return u[:, :N_src].clamp(min=0), (u[:, N_src] if fixed_bg is None else fixed_bg)
 
-        # Tikhonov-regularized lstsq via augmented system  [A ; √r·I_n_reg | 0] x = [b ; √r·prior].
-        # Only the first n_reg columns (spectrum) are penalized; remaining columns (bg) are free.
-        # When flux_reg <= 0, falls back to plain lstsq at no cost.
-        def _lstsq_reg(A, b, n_reg=None, prior=None):
-            n_cols = A.shape[-1]
-            n_reg  = n_cols if n_reg is None else n_reg
-            
-            if flux_reg <= 0:
-                return torch.linalg.lstsq(A, b, rcond=rcond).solution
-            
-            sqrt_r  = torch.tensor(flux_reg, device=device, dtype=dtype).sqrt()
-            eye_blk = sqrt_r * torch.eye(n_reg, device=device, dtype=dtype).unsqueeze(0).expand(N_wvl, -1, -1)
-            
-            if n_reg < n_cols:  # pad zeros for unpenalized columns (e.g. bg scalar)
-                eye_blk = torch.cat([eye_blk, torch.zeros(N_wvl, n_reg, n_cols - n_reg, device=device, dtype=dtype)], dim=-1)
-                
-            prior_v = prior if prior is not None else torch.zeros(N_wvl, n_reg, device=device, dtype=dtype)
-            
-            return torch.linalg.lstsq(
-                torch.cat([A, eye_blk], dim=1),
-                torch.cat([b, (sqrt_r * prior_v).unsqueeze(-1)], dim=1),
-                rcond=rcond
-            ).solution
-
-        _prior = (flux_prior.to(device=device, dtype=dtype) if flux_prior is not None
-                  else torch.zeros(N_wvl, N_src, device=device, dtype=dtype))
-
-        # Shared by both solvers: regularized lstsq solve for (spectrum, bg). If fixed_bg_val
-        # is given, bg is treated as fixed and only the (background-subtracted) spectrum is
-        # solved for; otherwise P is augmented with a constant column so bg is solved jointly.
-        # If weight is given (per-pixel, [N_wvl, N_pix, 1]), the system rows are scaled by its
-        # square root, turning the solve into a weighted least-squares fit (weight 0 == masked out).
-        # Returns spectrum [N_wvl, N_src] (non-negative) and bg [N_wvl].
-        def _solve_lstsq_spectrum(P_mat, I_mat, fixed_bg_val, safe=False, weight=None):
-            _san = _sanitize if safe else (lambda x, _name: x)
-            sqrt_w = weight.sqrt() if weight is not None else None
-            
-            if fixed_bg_val is None:
-                ones  = torch.ones(N_wvl, N_pix, 1, device=device, dtype=dtype)
-                P_aug = _san(torch.cat([P_mat, ones], dim=-1), "P_aug")
-                I_aug = I_mat
-                if sqrt_w is not None:
-                    P_aug = P_aug * sqrt_w
-                    I_aug = I_aug * sqrt_w
-                sol      = _san(_lstsq_reg(P_aug, I_aug, n_reg=N_src, prior=_prior), "lstsq solution")
-                spectrum = sol[:, :N_src, 0].clamp(min=0)
-                bg       = sol[:, N_src, 0]
-                
-            else:
-                I_centered = _san(I_mat - fixed_bg_val.view(N_wvl, 1, 1), "I_data centered")
-                P_w, I_w = P_mat, I_centered
-                if sqrt_w is not None:
-                    P_w = P_w * sqrt_w
-                    I_w = I_w * sqrt_w
-                sol        = _san(_lstsq_reg(P_w, I_w, prior=_prior), "lstsq solution")
-                spectrum   = sol[:, :, 0].clamp(min=0)
-                bg         = fixed_bg_val
-                
-            return spectrum, bg
-
+        def _render(spectrum, bg):
+            I_sim = torch.zeros_like(data_cube)
+            add_ROIs(I_sim, PSFs * spectrum.T.to(dtype).view(N_src, N_wvl, 1, 1), srcs.slices_local, srcs.slices_global)
+            return _sanitize(I_sim + bg.to(dtype).view(N_wvl, 1, 1), "Simulated field"), spectrum.to(dtype), bg.to(dtype)
 
         # ======================== Linear solver ========================
         if solver == 'linear':
-            spectrum, bg = _solve_lstsq_spectrum(P, I_data, fixed_bg, weight=W_data)
-            I_sim = (torch.matmul(P_full, spectrum.unsqueeze(-1)) + bg.view(N_wvl, 1, 1)).squeeze(-1).view(N_wvl, H_out, W_out)
-            return I_sim, spectrum, bg
+            with torch.no_grad():
+                return _render(*_split(_least_squares()))
 
-        #--------------------------------------------------------------------------
         # ======================== Non-linear solver ========================
+        # The spectra (and optionally the background) are kept positive by a softplus and the χ² is minimized with Adam. It is
+        # evaluated from M and rhs, so an iteration costs N_src² operations per wavelength, whatever the size of the field.
         def softplus_inv(y):
             eps = torch.finfo(y.dtype).eps
-            y   = _sanitize(y, "softplus_inv input").clamp_min(eps)
+            y   = y.clamp_min(eps)
             return torch.where(y > 20.0, y, torch.log(torch.expm1(y).clamp_min(eps)))
 
-        # Initialize from lstsq solution (warm-starting across λ-batches is not
-        # useful here: spectra vary strongly per wavelength while only PSF shape
-        # is smooth, so lstsq gives a better starting point every time)
-        if init_from_lstsq:
-            with torch.no_grad():
-                spec_init, bg_init = _solve_lstsq_spectrum(P, I_data, fixed_bg, safe=True, weight=W_data)
-                raw_spec_init = softplus_inv(spec_init)
-                raw_bg_init   = bg_init if bg_unconstrained else softplus_inv(bg_init.clamp_min(0))
-        else:
-            raw_spec_init = torch.zeros(N_wvl, N_src, device=device, dtype=dtype)
-            raw_bg_init   = fixed_bg.clone() if fixed_bg is not None else torch.zeros(N_wvl, device=device, dtype=dtype)
+        # Initialize from the least-squares solution (warm-starting across λ-batches is not useful here: spectra vary strongly
+        # per wavelength while only PSF shape is smooth, so least squares give a better starting point every time)
+        with torch.no_grad():
+            if init_from_lstsq:
+                spectrum_init, bg_init = _split(_least_squares())
+                raw_spectrum_init = softplus_inv(spectrum_init)
+                raw_bg_init       = bg_init if bg_unconstrained else softplus_inv(bg_init.clamp_min(0))
+            else:
+                raw_spectrum_init = torch.zeros_like(rhs[:, :N_src])
+                raw_bg_init       = torch.zeros_like(const)
 
-        raw_spectrum = torch.nn.Parameter(raw_spec_init.clone())
+        raw_spectrum = torch.nn.Parameter(raw_spectrum_init.clone())
         raw_bg       = torch.nn.Parameter(raw_bg_init.clone()) if fixed_bg is None else None
-        # P and I_data are plain tensors (no requires_grad); gradients only flow
-        # through raw_spectrum / raw_bg, keeping the computation graph minimal.
         optim_params = [raw_spectrum] + ([] if raw_bg is None else [raw_bg])
-        optimizer = torch.optim.Adam(optim_params, lr=lr)
-        _reg_prior = _prior.detach() if flux_reg > 0 else None  # pre-fetch for loop; no grad needed
+        optimizer    = torch.optim.Adam(optim_params, lr=lr)
 
-        # The data term is a mean over the pixels (weighted: over the total weight, so that masked-out / down-weighted pixels don't shrink
-        # the loss scale). The regularization is divided by the same number, so that the objective is the one of the least-squares solve
-        # (_lstsq_reg), Σ W r² + flux_reg Σ (spectrum - prior)², up to a constant factor. A mean over the spectrum entries instead weighted
-        # the regularization ~N_pix / N_src times more, and Adam drifted the fluxes low by about n_iter * lr flux units.
-        loss_norm = float(N_wvl * N_pix) if W_data is None else W_data.sum().clamp_min(torch.finfo(dtype).eps)
+        def _unknowns():
+            spectrum = F.softplus(raw_spectrum)
+            if raw_bg is None:
+                return spectrum
+            return torch.cat([spectrum, (raw_bg if bg_unconstrained else F.softplus(raw_bg)).unsqueeze(-1)], dim=-1)
 
+        # The loss is the mean weighted squared residual of the pixels plus the regularization, divided by the same number: the
+        # objective of the least-squares solve. (A mean over the spectrum entries instead weighted the regularization ~N_pix / N_src
+        # times more, and Adam drifted the fluxes low by about n_iter * lr flux units.)
         for i in range(n_iter):
             optimizer.zero_grad(set_to_none=True)
-            spectrum = F.softplus(raw_spectrum)
-            bg       = fixed_bg if raw_bg is None else (raw_bg if bg_unconstrained else F.softplus(raw_bg))
-            residual = torch.matmul(P, spectrum.unsqueeze(-1)) + bg.view(N_wvl, 1, 1) - I_data
-            squared  = residual.pow(2) if W_data is None else W_data * residual.pow(2)
-            data_loss = squared.sum() / loss_norm
-            loss = data_loss if _reg_prior is None else data_loss + flux_reg * (spectrum - _reg_prior).pow(2).sum() / loss_norm
+            u    = _unknowns()
+            loss = ((u * (torch.einsum('lij,lj->li', M, u) - 2 * rhs)).sum() + const.sum()) / loss_norm
 
             if not torch.isfinite(loss):
                 if verbose: print(f"iter {i:05d} | non-finite loss, stopping")
@@ -3158,16 +3092,8 @@ class MUSEObservation:
                 print(f"iter {i:05d} | loss = {loss.item():.6e}")
 
         with torch.no_grad():
-            spectrum = _sanitize(F.softplus(raw_spectrum), "final spectrum")
-            bg       = _sanitize(fixed_bg if raw_bg is None else (raw_bg if bg_unconstrained else F.softplus(raw_bg)), "final bg")
-            I_sim    = _sanitize(
-                (torch.matmul(P_full, spectrum.unsqueeze(-1)) + bg.view(N_wvl, 1, 1))
-                .squeeze(-1).view(N_wvl, H_out, W_out),
-                "Simulated field"
-            )
-
-        return I_sim.detach(), spectrum.detach(), bg.detach()
-
+            u = _sanitize(_unknowns(), "final spectrum")
+            return _render(u[:, :N_src], u[:, N_src] if fixed_bg is None else fixed_bg)
 
     def disentangle_flux_batched(
         self,
@@ -3186,7 +3112,8 @@ class MUSEObservation:
 
         PSFs for each λ-batch are simulated on-the-fly via
         PSFModelNFM.SimulateSpectralRange(Interpolated) so that only one batch of PSFs
-        lives in memory at a time. With λ_stride > 1, the PSFs of every batch are those
+        lives in memory at a time: λ_batch_size is reduced when the PSFs of all the sources
+        at that many slices do not fit in the memory limit. With λ_stride > 1, the PSFs of every batch are those
         of the full-spectrum interpolated simulation: the batch simulates the nodes in it
         and the nearest node on either side (the ones at the batch boundaries are simulated
         by both neighbouring batches).
@@ -3220,6 +3147,11 @@ class MUSEObservation:
         λ_full     = self.PSF_model.λ_full       # [N_wvl_full], in metres
         N_wvl_full = self.N_wvl_full
         H, W       = self.cube_full.shape[-2], self.cube_full.shape[-1]
+
+        # The PSF stamps of a λ-batch stay on the device: as simulated, scaled and multiplied by the spectra. They get half of the memory
+        stamps_per_slice = 3 * self.N_src * self.PSF_size**2 * torch.empty(0, dtype=dtype).element_size()
+        λ_batch_size = max(min(λ_batch_size, int(0.5 * available_memory(self.device, self.memory_limit) / stamps_per_slice)), 1)
+        disentangle_kwargs.setdefault('memory_limit', self.memory_limit)
 
         I_sim_full  = torch.zeros([N_wvl_full, H, W],       device='cpu', dtype=dtype)
         fluxes_full = torch.zeros([N_wvl_full, self.N_src], device='cpu', dtype=dtype)

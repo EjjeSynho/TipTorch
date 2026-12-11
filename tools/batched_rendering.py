@@ -22,6 +22,9 @@ sources fit in one batch, the loss is computed in one shot, as without this modu
 
 Only BatchedField._two_passes assumes an exact gradient: an approximate one for thousands of sources (spatial tiles, active subsets)
 would replace it and keep the rest.
+
+The fluxes of the sources are solved from the data within the same limit (MUSEObservation.disentangle_flux): normal_equations
+accumulates the equations of that fit over bands of the field, instead of building one image of the field per source and wavelength.
 """
 import gc
 import warnings
@@ -38,6 +41,7 @@ GB = 1024**3
 BYTES_PER_OTF_PIXEL = {False: 57.0, True: 120.0}
 FIXED_OVERHEAD = 0.5 # memory of a model call that does not grow with its sources, in sources (measured: 0.1-0.5)
 MEMORY_SAFETY  = 0.8 # fraction of the available memory given to a batch: the rest covers fragmentation and the loss
+BAND_ROWS      = 32  # rows of the field per band of normal_equations: the fewer, the fewer sources reach a band (see there)
 
 OutOfMemoryError = getattr(torch, 'OutOfMemoryError', torch.cuda.OutOfMemoryError)
 
@@ -86,6 +90,62 @@ def plan_spectral_batches(ob, N_src: int, λ_batch_size: int, sequential: bool, 
         λ_batch_size = (λ_batch_size + 1) // 2
     return dict(src_batch_size=max(fit(), 1), λ_batch_size=λ_batch_size)
 
+
+def normal_equations(PSFs, srcs, data, weights=None, memory_limit=None):
+    """
+    The normal equations of the least-squares fit of the field per wavelength,  Σ_k flux_k · PSF_k + background ≈ data:
+
+        G = AᵀWA  [N_λ, N_src + 1, N_src + 1],    b = AᵀW·data  [N_λ, N_src + 1],    c = dataᵀW·data  [N_λ]
+
+    The columns of A are the PSFs of the sources placed in the field, the last one is constant (the background). A itself, one image of
+    the field per source and wavelength, is never built: G and b are accumulated over bands of BAND_ROWS rows of the field (fewer rows,
+    then fewer wavelengths at a time, when the memory is short), each with the sources that reach it only. The χ² of any
+    u = (fluxes, background) is then  uᵀGu − 2bᵀu + c.
+
+    All in float64, whatever the precision of the PSFs: the error of the fluxes solved from G grows with the square of the condition
+    number of A, 1e4 - 1e7 for a crowded field. Products in float32 gave fluxes 1e-3 off, and up to 10 % for the sources at the edge
+    of a cropped fit.
+
+    PSFs: [N_src, N_λ, h, w], placed with srcs.slices_local / slices_global; data, weights: [N_λ, H, W] (weights None = 1).
+    """
+    (N_src, N_λ), (H, W) = PSFs.shape[:2], data.shape[-2:]
+    device, dtype = PSFs.device, torch.float64
+    sqrt_w = None if weights is None else weights.sqrt()
+    G = torch.zeros(N_λ, N_src + 1, N_src + 1, device=device, dtype=dtype)
+    b = torch.zeros(N_λ, N_src + 1, device=device, dtype=dtype)
+
+    # A band holds its rows of the field for every source and wavelength, at most
+    row_bytes = (N_src + 1) * W * 8
+    budget    = available_memory(device, memory_limit)
+    N_rows    = int(budget / (row_bytes * N_λ))
+    N_λ_band  = N_λ if N_rows >= 1 else max(int(budget / row_bytes), 1)
+    N_rows    = min(max(N_rows, 1), BAND_ROWS, H)
+
+    for λ0 in range(0, N_λ, N_λ_band):
+        λs = slice(λ0, min(λ0 + N_λ_band, N_λ))
+        for r0 in range(0, H, N_rows):
+            r1      = min(r0 + N_rows, H)
+            reached = [k for k, ((y0, y1), _) in enumerate(srcs.slices_global) if y0 < r1 and y1 > r0]
+            columns = torch.tensor(reached + [N_src], device=device) # of A: the sources that reach the band and the background
+            band    = torch.zeros(λs.stop - λs.start, len(columns), r1 - r0, W, device=device, dtype=dtype) # Aᵀ of the rows r0...r1
+            band[:, -1] = 1.0
+            for i, k in enumerate(reached):
+                ((v0, _), (u0, u1)), ((y0, y1), (x0, x1)) = srcs.slices_local[k], srcs.slices_global[k]
+                top, bottom = max(y0, r0), min(y1, r1) # rows of the PSF stamp in the band
+                band[:, i, top - r0:bottom - r0, x0:x1] = PSFs[k, λs, v0 + top - y0:v0 + bottom - y0, u0:u1]
+
+            target = data[λs, r0:r1].to(dtype)
+            if sqrt_w is not None: # the rows of A and the data scaled by √W
+                band  *= sqrt_w[λs, None, r0:r1]
+                target = target * sqrt_w[λs, r0:r1]
+
+            band = band.flatten(-2)
+            G[λs, columns[:, None], columns] += torch.bmm(band, band.transpose(1, 2))
+            b[λs, columns] += torch.bmm(band, target.reshape(len(band), -1, 1)).squeeze(-1)
+
+    squared = data.to(dtype).pow(2)
+    c = (squared if weights is None else squared * weights).sum(dim=(-2, -1))
+    return G, b, c
 
 class BatchedField:
     """
