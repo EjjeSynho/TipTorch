@@ -417,7 +417,12 @@ class NFMCalibrator:
                 x_dict[key] = (v.reshape(-1)[:1].expand(cur.shape[0]) if cur.dim() == 1 else v.expand(cur.shape[0], -1).reshape(cur.shape)).clone()
                 
         PSF_model.update_manager_params(x_dict)
-        _ = PSF_model()
+        # Push the parameters into the model. When its sources share one observation (an OB), the first source is enough: the PSFs are
+        # not used here, and all the sources of a crowded field in one call take tens of GB (509 sources x 7 wavelengths: 33 GB)
+        if getattr(PSF_model, 'multiple_obs', True) or PSF_model.model.N_src == 1:
+            _ = PSF_model()
+        else:
+            _ = PSF_model(src_ids=[0])
 
 
     def check_compatibility(self, PSF_model) -> dict:

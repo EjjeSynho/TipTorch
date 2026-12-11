@@ -48,6 +48,7 @@ from tools.multisources import (
     extract_ROIs,
     add_ROIs
 )
+from tools.batched_rendering import BatchedField, plan_spectral_batches
 
 
 @dataclass
@@ -151,8 +152,14 @@ class MUSEObservation:
         bad_voxels: bool | dict = True,
         λ_stride:   int = 1,
         faint_NGS_jitter: bool = True,
+        memory_limit: None | float = None,
     ):
         """
+        memory_limit: [GB] cap on the memory this process uses on the device (the VRAM of the GPU, e.g. 4 or 8), for the simulation of
+        the sparse field: the sources are simulated in batches that fit under it (tools/batched_rendering.py), in FitPSFModel with the
+        same gradients as in one shot. None (default): what is free on the device when a method is called. Can be changed at any time
+        (ob.memory_limit).
+
         bad_voxels: detect the bad voxels of the cube when it is loaded (detect_bad_voxels in data_processing/MUSE_data_utils.py: junk
         with an abnormal STAT variance, isolated spikes and dips, flickering bright pixels). They are removed from the sparse cube and get
         zero weight in mask_full; the full cube itself is not modified. A dict overrides the detector defaults (BAD_VOXEL_DEFAULTS),
@@ -199,6 +206,8 @@ class MUSEObservation:
         # Jitter [mas] added in quadrature to the prediction for a faint NGS (see _apply_faint_NGS_jitter); 0 when none
         self.faint_NGS_jitter = faint_NGS_jitter
         self.NGS_jitter = 0.0
+        # [GB] cap on the memory of the process on the device, None = what is free when a method is called (see BatchedField)
+        self.memory_limit = memory_limit
         
         self.PSF_model = None
         self.hot_pixel_table = None
@@ -226,8 +235,6 @@ class MUSEObservation:
         # Empty image to store the simulated PSFs while adding them to the right locations in the field. This is more memory efficient than storing all PSFs
         # separately and also allows to overlap sources on top of each other, which is important for a realistic simulation and fitting
         self.canvas_sparse = torch.zeros([self.N_wvl, self.cube_sparse.shape[-2], self.cube_sparse.shape[-1]], device=self.device)
-        # Same idea here, but for the full-spectrum simulation. It's stored on CPU to save GPU memory since it's only used for visualization and evaluation
-        self.canvas_full = torch.zeros([self.N_wvl_full, self.cube_full.shape[-2], self.cube_full.shape[-1]], device='cpu')
 
         # Region to plot when visualizing the sources and fitting results
         self.ROI_plot = ROI_from_valid_mask(self.valid_mask)["slice"]
@@ -1650,10 +1657,12 @@ class MUSEObservation:
         H, W = self.cube_sparse.shape[-2:]
         yy, xx = torch.meshgrid(torch.arange(H, device=self.device, dtype=torch.float32),
                                 torch.arange(W, device=self.device, dtype=torch.float32), indexing='ij')
+        
         table = self.sources.table.iloc[list(subset.ids)]
         r = torch.stack([torch.hypot(xx - x, yy - y) for x, y in zip(table['x_peak'], table['y_peak'])]).amin(dim=0) # to the nearest
         ρ = r.unsqueeze(0) / self._control_radius().view(-1, 1, 1)
         weights = 1.0 + (AO_weight - 1.0) * ((ρ > 0.25) & (ρ < 1.0)).float()
+        
         return weights / weights.mean()
 
 
@@ -1719,26 +1728,14 @@ class MUSEObservation:
         Simulates the full-field PSF canvas for the given source subset (all sources by default).
         Accepts a pre-built SourcesSubset so spectra and ROI lists are already indexed,
         avoiding per-call list comprehensions in the fitting hot-path.
+
+        Returns the field [N_wvl, H, W], the raw PSFs [N, N_wvl, N_pix, N_pix] (None unless return_PSFs) and the flux normalization
+        [N, N_wvl]. Without gradients (torch.no_grad) the sources are simulated in batches that fit in memory_limit. With gradients
+        they are simulated in one call, whose memory grows with N_sources x N_wavelengths: the graph of the field cannot be kept
+        batch by batch. For a loss of the field with its gradient within the memory limit, see BatchedField.loss (as FitPSFModel).
+        x: the stacked parameter vector of the model, which then holds these parameters; None = its current parameters.
         """
-        if src_subset is None:
-            src_subset = self.sources.select(None) # None here = select all sources
-            
-        # Update model inputs from the stacked parameter vector. If None provided, use the current model parameters as they are
-        x_dict = self.PSF_model.inputs_manager.unstack(x, include_all=True, update=True) if x is not None else self.PSF_model.inputs_manager.to_dict()
-        # Pass None to NFM_wrapper when all sources are selected to avoid unnecessary indexing inside the model
-        all_selected = len(src_subset.ids) == self.N_src
-        # Index F_norm before forward() may modify x_dict in-place
-        F_norm = x_dict['F_norm'] if all_selected else x_dict['F_norm'][src_subset.ids]
-        PSFs_  = self.PSF_model(x_dict, src_ids=None if all_selected else src_subset.ids)
-        PSF_norm_factor = self.PSF_model.evaluate_splines(self.PSF_model.inputs_manager['F_norm_λ_ctrl'], self.PSF_model.λ_sim_normed)
-        
-        flux_normalization = F_norm.view(-1, 1) * PSF_norm_factor
-        PSFs = PSFs_ * (flux_normalization * src_subset.spectra_sparse).view(-1, self.N_wvl, 1, 1)
-        
-        if not return_PSFs:
-            return add_ROIs(self.canvas_sparse * 0.0, PSFs, src_subset.slices_local, src_subset.slices_global), None, flux_normalization
-        
-        return add_ROIs(self.canvas_sparse * 0.0, PSFs, src_subset.slices_local, src_subset.slices_global), PSFs_, flux_normalization
+        return BatchedField(self, src_subset).render(x, return_PSFs)
 
 
     def _simulate_spectral_range(
@@ -1757,16 +1754,28 @@ class MUSEObservation:
         PSFModelNFM.SimulateSpectralRange: every slice simulated for λ_stride = 1, one slice in λ_stride simulated and the others interpolated
         otherwise (SimulateSpectralRangeInterpolated). λ_stride and λ_batch_size default to the ones of the observation. The model's inputs
         are used as they are. Returns the PSFs [N_src_sim, N_λ_range, N_pix, N_pix] and the wavelengths [N_λ_range].
+
+        The sources and slices simulated per call of the model are reduced when the request (λ_batch_size slices of one source for
+        sequential, of all the sources otherwise) does not fit in memory_limit: same PSFs, in smaller batches (plan_spectral_batches).
         """
+        λ_batch_size = self.λ_batch_size if λ_batch_size is None else λ_batch_size
         kwargs = dict(
             λ_min        = λ_min,
             λ_max        = λ_max,
             src_ids      = src_ids,
-            λ_batch_size = self.λ_batch_size if λ_batch_size is None else λ_batch_size,
+            λ_batch_size = λ_batch_size,
             sequential   = sequential,
             verbose      = verbose,
             force_cpu    = force_cpu,
         )
+        if isinstance(self.PSF_model, PSFModelNFM):
+            N_sim  = self.N_src if src_ids is None else np.size(src_ids)
+            λ_full = self.PSF_model.λ_full
+            N_λ    = int(((λ_full >= (-np.inf if λ_min is None else λ_min)) & (λ_full <= (np.inf if λ_max is None else λ_max))).sum())
+            # On the device, the simulated PSFs and a scaled copy of them (float32) take from the memory of the simulation
+            on_device = 0 if force_cpu else 2 * N_sim * N_λ * self.PSF_size**2 * 4
+            kwargs.update(plan_spectral_batches(self, N_sim, λ_batch_size, sequential, on_device))
+
         λ_stride = self._resolve_λ_stride(λ_stride)
         if λ_stride > 1:
             return self.PSF_model.SimulateSpectralRangeInterpolated(λ_stride=λ_stride, **kwargs)
@@ -1784,40 +1793,12 @@ class MUSEObservation:
         λ_stride     = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
-        Does the same as simulate_sparse but for the full MUSE NFM spectrum. This is more memory-intensive and slower, so it's not used
-        in the fitting hot-path. Also, when spectra disentangling is enabled for the full spectrum, this function isn't used, too.
-        λ_stride: see the λ_stride property (None = self.λ_stride).
+        Does the same as simulate_sparse but for the full MUSE NFM spectrum (simulate_range over all of it). This is more memory-intensive
+        and slower, so it's not used in the fitting hot-path. Also, when spectra disentangling is enabled for the full spectrum, this
+        function isn't used, too. λ_stride: see the λ_stride property (None = self.λ_stride).
         """
-        if src_subset is None:
-            src_subset = self.sources.select(None)
-
-        all_selected = len(src_subset.ids) == self.N_src
-        # No inputs since the simulation fully relies on the inputs stored in the inputs_manager, which are already up-to-date
-        PSFs_full, _ = self._simulate_spectral_range(
-            src_ids      = None if all_selected else src_subset.ids,
-            λ_batch_size = λ_batch_size,
-            sequential   = True,
-            verbose      = verbose,
-            force_cpu    = force_cpu,
-            λ_stride     = λ_stride,
-        )
-        # Determine target device for all intermediate tensors
-        target_device = 'cpu' if force_cpu else self.device
-        # Now, chromatic PSF normalization factor must be re-evaluated for the full NFM spectrum
-        PSF_norm_factor_full = self.PSF_model.evaluate_splines(self.PSF_model.inputs_manager['F_norm_λ_ctrl'], self.PSF_model.λ_full_normed)
-        F_norm = self.PSF_model.inputs_manager['F_norm'] if all_selected else self.PSF_model.inputs_manager['F_norm'][src_subset.ids]
-
-        flux_normalization = (F_norm.view(-1, 1) * PSF_norm_factor_full).to(target_device)
-        # Apply the flux scaling; spectra_full is on CPU, move to target device if needed
-        spectra_full = src_subset.spectra_full.to(target_device)
-        PSFs_ = PSFs_full * (flux_normalization * spectra_full).view(-1, self.N_wvl_full, 1, 1)
-        canvas = self.canvas_full.to(target_device)
-        simulated_full = add_ROIs(canvas, PSFs_, src_subset.slices_local, src_subset.slices_global)
-
-        if not return_PSFs:
-            return simulated_full, None, flux_normalization
-        
-        return simulated_full, PSFs_full, flux_normalization
+        return self.simulate_range(src_subset=src_subset, return_PSFs=return_PSFs, λ_batch_size=λ_batch_size, force_cpu=force_cpu,
+                                   verbose=verbose, λ_stride=λ_stride)[:3]
 
 
     @torch.no_grad()
@@ -1905,10 +1886,7 @@ class MUSEObservation:
         PSFs_ = PSFs_range * (flux_normalization * spectra_range).view(-1, N_λ_range, 1, 1)
 
         # Build a zero canvas matching the sub-range spectral depth
-        canvas = torch.zeros(
-            (N_λ_range, self.canvas_full.shape[-2], self.canvas_full.shape[-1]),
-            device=target_device, dtype=self.canvas_full.dtype
-        )
+        canvas = torch.zeros((N_λ_range, *self.cube_full.shape[-2:]), device=target_device)
         simulated_range = add_ROIs(canvas, PSFs_, src_subset.slices_local, src_subset.slices_global)
 
         if not return_PSFs:
@@ -1919,22 +1897,25 @@ class MUSEObservation:
     # TODO: FIX WEIGHTING per sample
     def _loss_PSF(self, PSF_data: torch.Tensor, PSF_pred: torch.Tensor, fit_weights: FitWeights):
         diff = PSF_data - PSF_pred
-        # Spectral, source and pixel (AO-region) weights of the residuals
+        # Spectral and source weights [N_fit, N_wvl, 1, 1]. Every source's weight multiplies the residuals of the whole field (not the
+        # pixels of that source), so the mean over the sources of the weighted residuals of the field is taken on the weights alone:
+        # their mean square per wavelength for the squared terms, their mean for the absolute one. The same loss as with one weighted
+        # copy of the field per fitted source, without the N_fit copies.
         weights = fit_weights.spectral * fit_weights.per_src.view(-1, 1, 1, 1)
-        pixel = getattr(fit_weights, 'pixel', None) # absent from a FitWeights class older than the field (autoreload)
-        if pixel is not None:
-            weights = weights * pixel
-        residuals = diff * weights
-        MSE_loss = residuals.pow(2).mean() * fit_weights.MSE
-        MAE_loss = residuals.abs().mean()  * fit_weights.MAE
+        w_squared = weights.pow(2).mean(dim=0) # [N_wvl, 1, 1]
+        w_abs     = weights.abs().mean(dim=0)
+        pixel = getattr(fit_weights, 'pixel', None) # pixel (AO-region) weights; absent from a FitWeights class older than the field (autoreload)
+        residuals = diff if pixel is None else diff * pixel
+        MSE_loss = (residuals.pow(2) * w_squared).mean() * fit_weights.MSE
+        MAE_loss = (residuals.abs()  * w_abs).mean()     * fit_weights.MAE
 
         # Logarithmic loss: measures relative errors in log-space, making it naturally scale-invariant
         # and more sensitive to PSF wing structure where MSE/MAE have little influence.
         # eps is adaptive to the data peak to keep both arguments strictly positive at all flux levels.
         eps = PSF_data.detach().amax().clamp(min=1e-10) * 1e-5
         log_diff = torch.log(PSF_data.clamp(min=eps)) - torch.log(PSF_pred.clamp(min=eps))
-        log_residuals = log_diff * weights
-        log_loss = log_residuals.pow(2).mean() * fit_weights.log
+        log_residuals = log_diff if pixel is None else log_diff * pixel
+        log_loss = (log_residuals.pow(2) * w_squared).mean() * fit_weights.log
 
         # Since x input in simulate_sparse() updates the values inside the PSF_model (including F_norm), they now can be used directly here
         F_penalty = (self.PSF_model.inputs_manager['F_ctrl'] - 1.0).abs().mean()
@@ -2005,25 +1986,9 @@ class MUSEObservation:
         calibrator: NFMCalibrator,
         src_subset: Optional[SourcesSubset],
     ) -> torch.Tensor:
-        if src_subset is None:
-            src_subset = self.sources.select(None)
-
-        x_dict = self._calibrator_prediction_to_PSF_inputs(calibrator, x_stacked)
-        all_selected = len(src_subset.ids) == self.N_src
-        F_norm = x_dict['F_norm'] if all_selected else x_dict['F_norm'][src_subset.ids]
-
-        PSFs_ = self.PSF_model(
-            x_dict,
-            src_ids=None if all_selected else src_subset.ids,
-            update_params=True,
-        )
-        PSF_norm_factor = self.PSF_model.evaluate_splines(
-            x_dict['F_norm_λ_ctrl'],
-            self.PSF_model.λ_sim_normed,
-        )
-        flux_normalization = F_norm.view(-1, 1) * PSF_norm_factor
-        PSFs = PSFs_ * (flux_normalization * src_subset.spectra_sparse).view(-1, self.N_wvl, 1, 1)
-        return add_ROIs(self.canvas_sparse * 0.0, PSFs, src_subset.slices_local, src_subset.slices_global)
+        """ The sparse field for the calibrator outputs x_stacked: as simulate_sparse, in one call with their graph when gradients are on """
+        to_inputs = lambda x: self._calibrator_prediction_to_PSF_inputs(calibrator, x)
+        return BatchedField(self, src_subset, to_inputs=to_inputs).render(x_stacked)[0]
 
 
     def FineTuneCalibrator(
@@ -2044,6 +2009,7 @@ class MUSEObservation:
         loss_weights=None,
         λ_weights=None,
         AO_weight=1.0,
+        N_src_per_batch=None,
     ):
         """
         Fine-tune the NFM calibrator NN directly on this science observation.
@@ -2057,7 +2023,8 @@ class MUSEObservation:
         Increase ''regularization_looseness'' above 1 to let the NN move farther
         from its initial predictions, or set ''prediction_anchor'' /
         ''weight_anchor'' directly for finer control. ''loss_weights'', ''λ_weights''
-        and ''AO_weight'' weight the loss as in FitPSFModel.
+        and ''AO_weight'' weight the loss as in FitPSFModel. ''N_src_per_batch'': the sources simulated at a time, as in FitPSFModel
+        (None: as many as fit in memory_limit).
         """
         if self.model_type != 'tiptorch':
             raise ValueError("Calibrator fine-tuning is only available for model_type='TipTorch'.")
@@ -2085,7 +2052,9 @@ class MUSEObservation:
         tuned_mask = self._calibrator_output_mask(calibrator, tuned_params).unsqueeze(0)
         fixed_mask = ~tuned_mask.squeeze(0)
         fit_weights = self._compute_fitting_weights(loss_weights, λ_weights, AO_weight)
-        fit_subset = fit_weights.subset
+        # The field for the network outputs, in batches of sources when they do not fit in memory at once (the same loss and gradients)
+        batched = BatchedField(self, fit_weights.subset, to_inputs=lambda x: self._calibrator_prediction_to_PSF_inputs(calibrator, x),
+                               N_src_per_batch=N_src_per_batch, verbose=verbose)
 
         with torch.no_grad():
             x_ref = calibrator.net(tel).detach()
@@ -2105,9 +2074,7 @@ class MUSEObservation:
             optimizer.zero_grad(set_to_none=True)
             x_tuned = calibrator.net(tel)
             x_combined = torch.where(tuned_mask, x_tuned, x_ref)
-            model = self._simulate_sparse_from_calibrator(x_combined, calibrator, fit_subset)
-
-            data_loss = self.loss(None, self.cube_sparse, lambda _: model, fit_weights)
+            data_loss = batched.loss(x_combined, lambda field: self.loss(field, fit_weights))
             anchor_loss = torch.zeros((), device=self.device, dtype=data_loss.dtype)
             if fixed_mask.any():
                 anchor_loss = (x_tuned[:, fixed_mask] - x_ref[:, fixed_mask]).pow(2).mean()
@@ -2160,7 +2127,7 @@ class MUSEObservation:
                     f"lr={optimizer.param_groups[0]['lr']:.2e}" + (" *" if is_best else "")
                 )
 
-            del model, x_tuned, x_combined, data_loss, anchor_loss, drift_loss, loss
+            del x_tuned, x_combined, data_loss, anchor_loss, drift_loss, loss
             if bad_epochs >= patience:
                 if verbose:
                     print(f"Early stopping calibrator fine-tuning at epoch {epoch + 1}.")
@@ -2178,7 +2145,7 @@ class MUSEObservation:
             self.PSF_model.update_manager_params(x_best_dict)
             self.NGS_jitter = 0.0 # the tuned prediction replaces the corrected one
             
-            _ = self.PSF_model()
+            _ = self.simulate_sparse() # in batches of sources (no gradients here)
             self._update_flux_norm()
 
         if output_path is None:
@@ -2213,11 +2180,12 @@ class MUSEObservation:
         return {'history': history, 'best_loss': best_loss, 'path': saved_path}
 
 
-    def loss(self, x_, data, model, fit_weights: FitWeights):
-        model = model(x_) # generate the batch of PSFs
-        LO_loss  = self._loss_LO(fit_weights) # LO static modes loss
-        PSF_loss = self._loss_PSF(data, model, fit_weights=fit_weights) # loss related to PSF morphology
-        return LO_loss + PSF_loss + self._loss_wing()
+    def loss(self, field: torch.Tensor, fit_weights: FitWeights) -> torch.Tensor:
+        """
+        The loss of the fit for a simulated sparse field (simulate_sparse): its mismatch with the data, and the penalties on the
+        parameters of the PSF model, read in its inputs manager (the simulation of the field leaves them there).
+        """
+        return self._loss_PSF(self.cube_sparse, field, fit_weights) + self._loss_LO(fit_weights) + self._loss_wing()
 
 
     def _loss_wing(self):
@@ -2256,7 +2224,7 @@ class MUSEObservation:
 
     # TODO: provide sources selection from outside
     def FitPSFModel(self, fit=['PSF', 'astrometry', 'photometry'], repeat=2, max_iter=200, loss_weights=None, λ_weights=None, AO_weight=1.0,
-                    verbose=False) -> None:
+                    verbose=False, N_src_per_batch=None) -> None:
         """
         Fits the PSF model to the sources with a weight > 0 in sources_table, starting from the current parameters (the calibrator
         prediction, or an earlier fit). fit: any of 'PSF' (shape), 'astrometry' (sub-pixel shifts), 'photometry' (per-source fluxes).
@@ -2289,6 +2257,12 @@ class MUSEObservation:
 
         verbose: prints the loss at every iteration of every repeat. By default the fit prints one summary line at the end (the loss
         before and after, the iterations, the time), and a note when the last repeat stopped before converging.
+
+        N_src_per_batch: the fitted sources simulated at a time. None (default): all of them when they fit in memory (memory_limit, or
+        what is free on the device), otherwise as many as fit. In batches the loss and its gradient are the same as in one shot (the
+        gradient is accumulated over the batches in two passes, see tools/batched_rendering.py), at 1.3x the time per iteration for
+        batches of a few tens of sources (more for smaller ones) and a memory set by the batch instead of the number of sources:
+        18-23 MB per source and wavelength for 111 px PSFs.
         """
         fit = [fit] if isinstance(fit, str) else list(fit)
         unknown = set(fit) - {'PSF', 'astrometry', 'photometry'}
@@ -2307,13 +2281,12 @@ class MUSEObservation:
         optimizables_ = self._select_optimizable_variables(fit)
         weights_      = self._compute_fitting_weights(loss_weights, λ_weights, AO_weight)
         
-        fit_subset = weights_.subset  # pre-built once, reused every iteration
-        
-        run_fn = lambda x: self.simulate_sparse(x, fit_subset)[0] # inference function used by the optimizer
+        # The field of the fitted sources, in one shot when they fit in memory at once, otherwise in batches of sources
+        batched    = BatchedField(self, weights_.subset, N_src_per_batch=N_src_per_batch, verbose=verbose)
         loss_start = [] # the loss at the starting parameters: the first evaluation of the optimizer
 
         def loss_fn(x): # composite loss function to minimize
-            loss = self.loss(x, self.cube_sparse, run_fn, weights_)
+            loss = batched.loss(x, lambda field: self.loss(field, weights_))
             if not loss_start:
                 loss_start.append(loss.item())
             return loss
@@ -2336,9 +2309,10 @@ class MUSEObservation:
             iterations += int(result['nit'])
         # NOTE: Intrinsic values inside PSF_model.inputs manager are updated automatically on every function call
 
-        N_fitted = int((self.sources.table['weight'] > 1e-6).sum())
-        print(f"Fitted {', '.join(fit)} on {N_fitted} source{'s' if N_fitted > 1 else ''}: loss {loss_start[0]:.4g} → {float(result['fun']):.4g}, "
-              f"{iterations} iterations, {time.time() - t_start:.1f} s.")
+        N_fitted, N_batch = len(weights_.subset), batched.sources_per_batch(True)
+        in_batches = f" in batches of {N_batch}" if N_batch < N_fitted else ''
+        print(f"Fitted {', '.join(fit)} on {N_fitted} source{'s' if N_fitted > 1 else ''}{in_batches}: loss {loss_start[0]:.4g} → "
+              f"{float(result['fun']):.4g}, {iterations} iterations, {time.time() - t_start:.1f} s.")
         status = int(result.get('status', 0))
         if status == 1:
             print(f"Note: the last repeat stopped at max_iter={max_iter} before reaching the tolerance: more iterations or another repeat "
@@ -2367,6 +2341,11 @@ class MUSEObservation:
 
         λ_stride: for the full spectrum, one slice in λ_stride simulated and the others interpolated (see the λ_stride property;
         None = self.λ_stride). The disentangling still solves every slice of the cube.
+
+        The sources are simulated in batches that fit in memory_limit (None: what is free on the device), with the same result;
+        N_src_per_batch sets the sources per batch instead (for the full spectrum: without disentangling only), N_λ_per_batch the
+        wavelength slices per batch of the full spectrum (None = self.λ_batch_size). The disentangling itself is not batched over the
+        sources: it builds one image of the field per source and wavelength of a batch.
         '''
         self._ensure_model()
 
@@ -2416,17 +2395,12 @@ class MUSEObservation:
                     if N_src_per_batch is None:
                         simulated, _, _ = self.simulate_full(λ_batch_size=N_λ_per_batch, λ_stride=λ_stride)
                     else:
-                        source_indices = np.arange(len(self.sources))
-                        np.random.shuffle(source_indices)
-                        batches = np.array_split(source_indices, (len(self.sources) + N_src_per_batch - 1) // N_src_per_batch)
-
-                        device_ = 'cpu' if force_cpu else self.device
-
-                        simulated = torch.zeros([self.N_wvl_full, self.cube_full.shape[-2], self.cube_full.shape[-1]], device=device_, dtype=self.PSF_model.dtype)
-
-                        for batch in tqdm(batches):
-                            src_subset = self.sources.select(batch)
-                            simulated += self.simulate_full(src_subset=src_subset, λ_batch_size=N_λ_per_batch, force_cpu=force_cpu, λ_stride=λ_stride)[0]
+                        # The PSFs of N_src_per_batch sources over the whole spectrum are held at a time
+                        simulated = None
+                        for i in tqdm(range(0, len(self.sources), N_src_per_batch)):
+                            src_subset = self.sources.select(list(range(i, min(i + N_src_per_batch, len(self.sources)))))
+                            field = self.simulate_full(src_subset, λ_batch_size=N_λ_per_batch, force_cpu=force_cpu, λ_stride=λ_stride)[0]
+                            simulated = field if simulated is None else simulated.add_(field)
 
             self.simulated_full = simulated.cpu() if force_cpu else simulated
             # TODO: what's up with the background subtraction here?
@@ -2434,8 +2408,8 @@ class MUSEObservation:
             
         # ------------- In this branch, only the fast simulation of the sparse subset is done
         else: #TODO: PSFs must add-up exactly to 1 per λ when getting the true spectrum
-            with torch.no_grad():
-                simulated, PSFs, flux_normalization = self.simulate_sparse(x=None, src_subset=None, return_PSFs=disentangle_spectra)
+            with torch.no_grad(): # in batches of sources within the memory limit
+                simulated, PSFs, flux_normalization = BatchedField(self, N_src_per_batch=N_src_per_batch).render(return_PSFs=disentangle_spectra)
             
             if disentangle_spectra:
                 # The PSFs are disentangled normalized to unit flux over an infinite radius, so the fluxes are the total fluxes of the sources
@@ -2769,7 +2743,7 @@ class MUSEObservation:
                 PSFs, _ = self._simulate_spectral_range(src_ids=positions, λ_batch_size=λ_batch_size, sequential=True, verbose=verbose,
                                                         force_cpu=True, λ_stride=λ_stride)
             else:
-                PSFs = self.PSF_model(src_ids=positions).detach() # the sparse wavelengths of the fit
+                PSFs = self.simulate_sparse(src_subset=self.sources.select(positions), return_PSFs=True)[1] # the sparse wavelengths of the fit
         return PSFs.cpu().float()
 
 
@@ -4283,7 +4257,7 @@ class MUSEObservation:
                     setattr(self, attr, None)
         
         # Delete CPU tensors (to free RAM)
-        cpu_attrs = ['cube_full', 'cube_stat', 'mask_full', 'canvas_full', 'simulated_full', 'residue_full', 'λ_full', 'flux_λ_norm']
+        cpu_attrs = ['cube_full', 'cube_stat', 'mask_full', 'simulated_full', 'residue_full', 'λ_full', 'flux_λ_norm']
         for attr in cpu_attrs:
             if hasattr(self, attr) and getattr(self, attr) is not None:
                 tensor = getattr(self, attr)

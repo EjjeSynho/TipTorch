@@ -65,7 +65,7 @@ def fit_example(ob) -> dict:
     ob.FitPSFModel(fit=['PSF', 'astrometry', 'photometry'], repeat=2, max_iter=100)
     w = ob._compute_fitting_weights()
     with torch.no_grad():
-        loss = float(ob.loss(None, ob.cube_sparse, lambda x: ob.simulate_sparse(x, w.subset)[0], w))
+        loss = float(ob.loss(ob.simulate_sparse(src_subset=w.subset)[0], w))
     return {'loss': loss, 'F_ctrl': ob.PSF_model.inputs_manager['F_ctrl'].detach().cpu().flatten().tolist(), 'J_ctrl': J_ctrl(ob).tolist()}
 
 

@@ -759,8 +759,9 @@ class PSFModelNFM:
     
     
     def SetWavelengths(self, wavelengths: torch.Tensor, refresh_static_OTF=False):
-        # Cheap pointer check first (same tensor object → same values, no GPU sync needed)
-        if self.λ_sim.data_ptr() == wavelengths.data_ptr():
+        # Cheap pointer check first (same memory and layout → same values, no GPU sync needed). The shape is part of it: a view of the
+        # current wavelengths (e.g. the first three of them) starts at the same address
+        if self.λ_sim.data_ptr() == wavelengths.data_ptr() and self.λ_sim.shape == wavelengths.shape and self.λ_sim.stride() == wavelengths.stride():
             return
         # Fallback value check - forces a CUDA sync, but only reached for distinct tensor objects
         if self.λ_sim.shape == wavelengths.shape and \
@@ -802,13 +803,14 @@ class PSFModelNFM:
 
 
     @torch.no_grad()
-    def _simulate_slices(self, global_indices, src_ids_list, λ_batch_size, sequential, verbose, store) -> None:
+    def _simulate_slices(self, global_indices, src_ids_list, λ_batch_size, sequential, verbose, store, src_batch_size=None) -> None:
         '''
         Core of the full-spectrum simulation. Simulates the slices 'global_indices' of λ_full (any increasing subset of it) in batches of
         'λ_batch_size' slices and hands every simulated batch over to store(src_sl, out_sl, PSFs): PSFs [n_src, n_λ, N_pix, N_pix] lives on
         self.device and holds the sources src_ids_list[src_sl] at the slices global_indices[out_sl]. The batches come in increasing λ order,
-        with the sources one at a time when 'sequential' (src_sl = slice(i, i+1)), all together otherwise (src_sl = slice(None)).
-        The sparse-grid state of the model is restored afterwards.
+        with the sources one at a time when 'sequential' (src_sl = slice(i, i+1)), all together otherwise (src_sl = slice(0, N_src_sim)),
+        or 'src_batch_size' of them at a time when it is given (it overrides 'sequential'; the memory of a forward call grows with
+        sources x slices). The sparse-grid state of the model is restored afterwards.
         '''
         λ_range   = self.λ_full[global_indices]
         N_src_sim = len(src_ids_list)
@@ -859,7 +861,9 @@ class PSFModelNFM:
             pbar = tqdm(total=N_λ_range, desc='Simulating spectral range')
 
         # ── 3. PSF simulation loop ──────────────────────────────────────────────────
-        self.model.N_src = 1 if sequential else N_src_sim
+        # Sources per forward call
+        n_per_call  = (1 if sequential else N_src_sim) if src_batch_size is None else max(1, min(int(src_batch_size), N_src_sim))
+        src_batches = [slice(i, min(i + n_per_call, N_src_sim)) for i in range(0, N_src_sim, n_per_call)]
 
         try:
             for out_sl in out_batches:
@@ -869,29 +873,31 @@ class PSFModelNFM:
                 if verbose:
                     pbar.update(len(λ_batch))
 
-                # When LO NCPAs are active, ComputeStaticOTF(phase) below immediately overwrites
-                # the diffraction-limited static OTF; skip the wasted pupil FFT inside SetWavelengths.
-                self.model.SetWavelengths(λ_batch, refresh_static_OTF=not self.LO_NCPAs)
-
                 for entry in polychromatic_params:
                     x_[entry] = x_dict[entry][..., global_sl]
 
-                # LO NCPAs induced phase error is shared between all sources, but varies with λ
-                if self.LO_NCPAs:
-                    cd_batch = x_dict['chrom_defocus'][..., global_sl] if self.chrom_defocus else None
-                    self.model.ComputeStaticOTF(self.phase_func(x_dict['LO_coefs'], cd_batch))
+                for i, src_sl in enumerate(src_batches):
+                    n_src = src_sl.stop - src_sl.start
+                    if i == 0:
+                        # The grids of the batch. When LO NCPAs are active, ComputeStaticOTF(phase) below immediately overwrites
+                        # the diffraction-limited static OTF; skip the wasted pupil FFT inside SetWavelengths.
+                        self.model.N_src = n_src
+                        self.model.SetWavelengths(λ_batch, refresh_static_OTF=not self.LO_NCPAs)
+                        # LO NCPAs induced phase error is shared between all sources, but varies with λ
+                        if self.LO_NCPAs:
+                            cd_batch = x_dict['chrom_defocus'][..., global_sl] if self.chrom_defocus else None
+                            self.model.ComputeStaticOTF(self.phase_func(x_dict['LO_coefs'], cd_batch))
+                    elif n_src != self.model.N_src:
+                        # A last, smaller batch of sources: the tensors sized by the number of sources are rebuilt, the static OTF
+                        # of these wavelengths is kept
+                        self.model.N_src = n_src
+                        self.model.SetWavelengths(λ_batch, refresh_static_OTF=False)
 
-                if sequential:
-                    for out_idx, src_id in enumerate(src_ids_list):
-                        for entry in per_src_params:
-                            x_[entry] = (x_dict[entry][src_id, global_sl].unsqueeze(0) if entry in polychromatic_params else x_dict[entry][src_id, ...].unsqueeze(0))
-
-                        store(slice(out_idx, out_idx + 1), out_sl, self.model(x_, None, None))
-                else:
+                    ids = src_ids_list[src_sl]
                     for entry in per_src_params:
-                        x_[entry] = (x_dict[entry][src_ids_list, :][:, global_sl] if entry in polychromatic_params else x_dict[entry][src_ids_list, ...])
+                        x_[entry] = (x_dict[entry][ids, :][:, global_sl] if entry in polychromatic_params else x_dict[entry][ids, ...])
 
-                    store(slice(None), out_sl, self.model(x_, None, None))
+                    store(src_sl, out_sl, self.model(x_, None, None))
 
         finally:
             # ── 4. Restore sparse model state ──────────────────────────────────────────────
@@ -924,6 +930,7 @@ class PSFModelNFM:
         sequential   = True,
         verbose      = False,
         force_cpu    = True,
+        src_batch_size = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         '''
         Simulate PSFs over a sub-range (or the full range) of the MUSE NFM spectrum.
@@ -943,6 +950,8 @@ class PSFModelNFM:
             Show a tqdm progress bar over wavelength slices.
         force_cpu : bool
             Store the output tensor on CPU to avoid VRAM overflow.
+        src_batch_size : int or None
+            Sources per forward call, instead of one ('sequential') or all of them: VRAM scales with src_batch_size x λ_batch_size.
 
         Returns
         -------
@@ -958,7 +967,7 @@ class PSFModelNFM:
         def store(src_sl, out_sl, PSFs):
             PSFs_out[src_sl, out_sl] = PSFs.cpu() if force_cpu else PSFs
 
-        self._simulate_slices(global_indices, src_ids_list, λ_batch_size, sequential, verbose, store)
+        self._simulate_slices(global_indices, src_ids_list, λ_batch_size, sequential, verbose, store, src_batch_size)
 
         return PSFs_out, λ_range   # [N_src_sim, N_λ_range, N_pix, N_pix], [N_λ_range]
 
@@ -1014,6 +1023,7 @@ class PSFModelNFM:
         verbose       = False,
         force_cpu     = True,
         interpolation = 'linear',
+        src_batch_size = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         '''
         Approximation of SimulateSpectralRange: only every λ_stride-th slice of the spectrum is simulated (the nodes, see
@@ -1032,7 +1042,7 @@ class PSFModelNFM:
 
         Parameters
         ----------
-        λ_min, λ_max, src_ids, sequential, verbose, force_cpu :
+        λ_min, λ_max, src_ids, sequential, verbose, force_cpu, src_batch_size :
             As in SimulateSpectralRange.
         λ_stride : int
             One simulated slice per λ_stride slices (1 = SimulateSpectralRange).
@@ -1057,7 +1067,7 @@ class PSFModelNFM:
         N_nodes      = nodes_global.numel()
 
         if N_nodes >= N_λ_range: # nothing to gain: every slice is simulated
-            return self.SimulateSpectralRange(λ_min, λ_max, src_ids, λ_batch_size, sequential, verbose, force_cpu)
+            return self.SimulateSpectralRange(λ_min, λ_max, src_ids, λ_batch_size, sequential, verbose, force_cpu, src_batch_size)
 
         # Positions of the nodes relative to the range: the outer two may lie outside of it (negative, or beyond its last slice)
         nodes = (nodes_global - global_indices[0]).cpu()
@@ -1096,10 +1106,9 @@ class PSFModelNFM:
             PSFs_out[src_sl, t_0:t_1] = PSFs_interp.cpu() if force_cpu else PSFs_interp
 
         # At least two nodes in the first batch, to extrapolate the slices before the first node
-        self._simulate_slices(nodes_global, src_ids_list, max(int(λ_batch_size), 2), sequential, verbose, store)
+        self._simulate_slices(nodes_global, src_ids_list, max(int(λ_batch_size), 2), sequential, verbose, store, src_batch_size)
 
         return PSFs_out, λ_range   # [N_src_sim, N_λ_range, N_pix, N_pix], [N_λ_range]
-
 
 
     @torch.no_grad()

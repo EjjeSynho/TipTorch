@@ -6,10 +6,12 @@ fitted ('predicted') or the whole PSF model ('fitted'), the source fluxes and th
 of the data and of the model are compared: peak and FWHM error per wavelength (white-light stack over the sources) and per source.
 
     python tests/omega_cen_prediction.py [--cubes all | name.fits ...] [--bundle path] [--mode predicted|fitted] [--device cuda:1]
+                                         [--memory-limit GB]
                                          [--out results.json] [--max-peak-err 6]
 
 Requires the ω Cen data of project_config.json (MUSE_data_folder/omega_cluster: raw_data, reduced_cubes, cached_cubes, metadata/HST_srcs_*.csv)
-and a GPU with ~75 GB free (509 sources x 7 wavelengths x 111 px PSFs in one batch); ~4 min per cube in 'predicted' mode, ~12 min in 'fitted'.
+and a GPU. In one batch (509 sources x 7 wavelengths x 111 px PSFs) the fit takes ~65 GB; with less free memory, or with --memory-limit, the
+sources are simulated in batches with the same results (tools/batched_rendering.py). ~4 min per cube in 'predicted' mode, ~12 min in 'fitted'.
 Reference (2026-11-30, installed calibrator: 3-seed ensemble without wing and anisotropic jitter, 'predicted'), mean |peak error| / FWHM error:
 2.5 / 2.0 % on DATACUBEFINALexpcombine_20200224T050448_7388e773, .303 5.5 / 4.2, .337 8.2 / 8.6, .345 5.9 / 8.2, .871 11.8 / 5.1 % (mean 6.8 / 5.6 %).
 The other three cubes (.821, d33feab3, fb6f4016) keep a background leftover and say little about the calibrator (18.1, 7.5, 6.1 %).
@@ -63,11 +65,12 @@ def available_cubes() -> list:
     return [s + '.fits' for s in stems if (s + '.fits') in set(matches['cube'])]
 
 
-def load_observation(cube: str, device) -> MUSEObservation:
+def load_observation(cube: str, device, memory_limit=None) -> MUSEObservation:
     matches, _ = MatchRawWithCubes(DATA_DIR / "raw_data", DATA_DIR / "reduced_cubes", verbose=False)
     cube_path  = DATA_DIR / "reduced_cubes" / cube
     raw_file   = DATA_DIR / "raw_data" / matches.loc[matches['cube'] == cube]['raw'].values[0]
-    ob = MUSEObservation(raw_file, cube_path, DATA_DIR / "cached_cubes" / f"{cube_path.stem}.pickle", PSF_size=111, model_type='TipTorch', device=device)
+    ob = MUSEObservation(raw_file, cube_path, DATA_DIR / "cached_cubes" / f"{cube_path.stem}.pickle", PSF_size=111, model_type='TipTorch', device=device,
+                         memory_limit=memory_limit)
 
     if cube_path.stem in BG_PRIORS:
         ob.bg_prior = torch.tensor(BG_PRIORS[cube_path.stem], device=ob.device, dtype=ob.cube_sparse.dtype)
@@ -138,9 +141,12 @@ def stack_metrics(ob: MUSEObservation, data: torch.Tensor, model: torch.Tensor, 
     }
 
 
-def evaluate_cube(cube: str, bundle=None, mode: str = 'predicted', device=default_device) -> dict:
-    ob = load_observation(cube, device)
+def evaluate_cube(cube: str, bundle=None, mode: str = 'predicted', device=default_device, memory_limit=None) -> dict:
+    ob = load_observation(cube, device, memory_limit)
     t0 = time.time()
+    on_GPU = torch.device(device).type == 'cuda'
+    if on_GPU:
+        torch.cuda.reset_peak_memory_stats(device)
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         ob.InitSimulation(path_to_calibrator=bundle)
@@ -161,6 +167,7 @@ def evaluate_cube(cube: str, bundle=None, mode: str = 'predicted', device=defaul
         **stack_metrics(ob, data, model),
         'background': to_list(ob.background_sparse), 'background_left': to_list(bg_left),
         'predicted_params': predicted, 'time_s': round(time.time() - t0, 1),
+        'peak_GPU_GB': round(torch.cuda.max_memory_allocated(device) / 1024**3, 2) if on_GPU else None,
     }
     ob.cleanup()
     return result
@@ -173,6 +180,7 @@ if __name__ == '__main__':
     parser.add_argument('--mode',   default='predicted', choices=['predicted', 'fitted'])
     parser.add_argument('--device', default=None)
     parser.add_argument('--out',    default=None, help='JSON file for the results')
+    parser.add_argument('--memory-limit', type=float, default=None, help='[GB] cap on the GPU memory of the run (MUSEObservation(memory_limit=...)); default: what is free')
     parser.add_argument('--max-peak-err', type=float, default=None, help='[%%] pass threshold on the mean |peak error| of every cube')
     args = parser.parse_args()
 
@@ -181,10 +189,11 @@ if __name__ == '__main__':
     results = []
 
     for cube in cubes:
-        r = evaluate_cube(cube, bundle=args.bundle, mode=args.mode, device=device)
+        r = evaluate_cube(cube, bundle=args.bundle, mode=args.mode, device=device, memory_limit=args.memory_limit)
         results.append(r)
         print(f"{r['cube'][-28:]:>28s} | peak {r['peak_err_mean_abs']:5.2f} % | FWHM {r['FWHM_err_mean_abs']:5.2f} % | per wavelength (peak) "
-              f"{r['peak_err_per_wvl']} | sources: median {r['src_peak_err_median']:.1f} %, flux-weighted {r['src_peak_err_flux_weighted']:.1f} %")
+              f"{r['peak_err_per_wvl']} | sources: median {r['src_peak_err_median']:.1f} %, flux-weighted {r['src_peak_err_flux_weighted']:.1f} % | "
+              f"{r['time_s']:.0f} s" + (f", peak GPU memory {r['peak_GPU_GB']:.1f} GB" if r['peak_GPU_GB'] is not None else ''))
         if args.out:
             with open(args.out, 'w') as f:
                 json.dump(results, f, indent=1)
