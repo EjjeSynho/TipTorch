@@ -30,9 +30,7 @@ from tiptorch.tools.utils import PupilVLT
 
 λ_MIN, λ_MAX = 475e-9, 935e-9 # [m], MUSE NFM
 
-results = []
-def check(name, ok, info=''):
-    results.append(bool(ok)); print(f"[{'PASS' if ok else 'FAIL'}] {name}" + (f'  ({info})' if info else ''), flush=True)
+from _common import check, finish
 
 
 def make_model(wavelengths, device, fov=64, pixel_scale=None, **kwargs):
@@ -205,8 +203,7 @@ def main():
           f'relative error {err_N:.1e}, from n = 1 + N in float32: {err_n:.1e}')
     model.cleanup()
 
-    print(f"\n{sum(results)}/{len(results)} checks passed")
-    sys.exit(0 if all(results) else 1)
+    finish()
 
 
 if __name__ == '__main__':

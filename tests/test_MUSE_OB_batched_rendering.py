@@ -45,9 +45,7 @@ from tools.multisources import add_ROIs
 CUBE  = 'DATACUBEFINALexpcombine_20200224T050448_7388e773.fits'
 N_SRC = 64
 
-results = []
-def check(name, ok, info=''):
-    results.append(bool(ok)); print(f"[{'PASS' if ok else 'FAIL'}] {name}" + (f'  ({info})' if info else ''), flush=True)
+from _common import check, finish
 
 rel = lambda a, b: float((a - b).norm() / b.norm())
 
@@ -396,8 +394,7 @@ def main():
     model.SetWavelengths(λ)
     check("SetWavelengths: a view of the current wavelengths is not taken for them", model.λ_sim.shape == λ.shape and tuple(model.model.wvl.shape)[-1] == len(λ))
 
-    print(f"\n{sum(results)}/{len(results)} checks passed")
-    sys.exit(0 if all(results) else 1)
+    finish()
 
 
 if __name__ == '__main__':

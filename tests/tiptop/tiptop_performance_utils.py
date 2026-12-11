@@ -1,5 +1,5 @@
 """
-Shared helpers of the TIPTOP vs TipTorch performance tests (`tests/test_tiptop_*_performance.py`):
+Shared helpers of the TIPTOP vs TipTorch performance tests (`tests/tiptop/test_tiptop_*_performance.py`):
 
 - the astro-tiptop checkouts (`TipTop_path` of project_config.json) on `sys.path`, P3 / MASTSEL (cupy) on the same GPU as TipTorch;
 - `timed_runs`: one warm-up call followed by `repeats` timed calls (wall clock, CUDA-synchronized), returning the median and all times;
@@ -28,7 +28,7 @@ for repo in ('TIPTOP', 'P3', 'MASTSEL', 'SYMAO', 'SEEING'): # the astro-tiptop c
 
 TIPTOP_ROOT = ASTRO_TIPTOP / 'TIPTOP'
 PERF_TEST   = TIPTOP_ROOT / 'tiptop' / 'perfTest'
-OUTPUT      = Path(__file__).resolve().parent / 'runs' / 'performance'
+OUTPUT      = Path(__file__).resolve().parents[1] / 'runs' / 'performance'
 DEVICE      = torch.device(default_device) if torch.cuda.is_available() else torch.device('cpu')
 
 MUSE_TIPTOP_INI   = PERF_TEST / 'MUSE_LTAO.ini'

@@ -12,7 +12,7 @@ normalized difference and the radial profiles. One figure per test:
 Requirements: the `TipTop` conda env (P3, MASTSEL, TIPTOP, TipTorch), the astro-tiptop checkouts at `TipTop_path` of
 project_config.json (its `TIPTOP/tiptop/data` FITS files are needed for METIS), and optionally a CUDA device.
 Runtime about one minute in total, dominated by P3 (MAVIStest ~15 s, METIS ~10 s). Figures go to tests/runs/visual_comparison/.
-Run: python tests/test_tiptop_visual_comparison.py  (the TipTop env has no pytest).
+Run: python tests/tiptop/test_tiptop_visual_comparison.py  (the TipTop env has no pytest).
 """
 
 import os
@@ -38,7 +38,7 @@ for repo in ('TIPTOP', 'P3', 'MASTSEL', 'SYMAO', 'SEEING'): # the astro-tiptop c
 TIPTOP_ROOT = ASTRO_TIPTOP / 'TIPTOP'
 
 PERF_TEST = TIPTOP_ROOT / 'tiptop' / 'perfTest'
-OUTPUT = Path(__file__).resolve().parent / 'runs' / 'visual_comparison'
+OUTPUT = Path(__file__).resolve().parents[1] / 'runs' / 'visual_comparison'
 DEVICE = 'cuda' if torch.cuda.is_available() else 'cpu'
 SR_TOLERANCE = 0.15 # relative, on the rendered pointings
 

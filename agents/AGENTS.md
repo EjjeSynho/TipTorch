@@ -11,7 +11,7 @@ TipTorch is an installable Python package under `src/tiptorch/`. Core PSF models
 - `.\setup_env_Windows.ps1 -Development` creates a Conda development environment on Windows.
 - `./setup_env_Linux_MacOS_WSL.sh --development` creates the equivalent environment on Linux, macOS, or WSL.
 - `python -m build` builds source and wheel artifacts into `dist/`.
-- `python tests/TipTorch_profiler.py` runs the profiler script when required data and GPU settings are available.
+- `python tests/test_<subject>.py` runs one check script (no pytest: each prints `[PASS]` / `[FAIL]` lines and exits with 1 on a failure); the docstring at its top lists the data, GPU memory and runtime it needs.
 
 ## Coding Style & Naming Conventions
 
@@ -19,7 +19,7 @@ Use Python 3.11+ and follow the existing scientific-code style: 4-space indentat
 
 ## Testing Guidelines
 
-Add focused tests or validation scripts near `tests/` for changes to PSF math, config parsing, or resource management. Name new runnable checks with a clear subject, for example `tests/test_config_manager.py` or `tests/PSD_comparison_with_P3.py`. Document required cache files, CUDA assumptions, and expected runtime at the top of heavyweight scripts. Before opening a PR, at minimum import the package and run the relevant script on the target device.
+Add focused tests or validation scripts near `tests/` for changes to PSF math, config parsing, or resource management. Name new runnable checks with a clear subject, for example `tests/test_config_manager.py`, and take `check` / `finish` from `tests/_common.py`. Scripts that need the astro-tiptop checkouts (comparisons with P3 / TIPTOP and the performance benchmarks) go to `tests/tiptop/`. Outputs go to `tests/runs/` (gitignored). Document required cache files, CUDA assumptions, and expected runtime at the top of heavyweight scripts. Before opening a PR, at minimum import the package and run the relevant script on the target device.
 
 ## Commit & Pull Request Guidelines
 

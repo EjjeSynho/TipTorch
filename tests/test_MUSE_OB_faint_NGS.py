@@ -33,9 +33,7 @@ QUASARS = Path(project_settings['MUSE_data_folder']) / 'quasars'
 OMEGA   = Path(project_settings['MUSE_data_folder']) / 'omega_cluster' / 'cached_cubes'
 STD     = Path(project_settings['MUSE_STD_data_folder'])
 
-results = []
-def check(name, ok, info=''):
-    results.append(bool(ok)); print(f"[{'PASS' if ok else 'FAIL'}] {name}" + (f'  ({info})' if info else ''), flush=True)
+from _common import check, finish, load_J0259
 
 
 def stub(telemetry: dict) -> MUSEObservation:
@@ -67,16 +65,6 @@ def fit_example(ob) -> dict:
     with torch.no_grad():
         loss = float(ob.loss(ob.simulate_sparse(src_subset=w.subset)[0], w))
     return {'loss': loss, 'F_ctrl': ob.PSF_model.inputs_manager['F_ctrl'].detach().cpu().flatten().tolist(), 'J_ctrl': J_ctrl(ob).tolist()}
-
-
-def load_J0259(device, **kwargs) -> MUSEObservation:
-    D = QUASARS / 'J0259'
-    ob = MUSEObservation(D / 'MUSE.2024-12-05T03_15_37.598.fits.fz', D / 'J0259-0901_all.fits', D / 'J0259-0901_all.pickle', device=device, **kwargs)
-    ob.verbose = False
-    ob.DetectSources(nsigma=35, threshold='auto')
-    ob.NameSources({0: 'A', 1: 'B'})
-    ob._ensure_model()
-    return ob
 
 
 def main():
@@ -164,8 +152,7 @@ def main():
 
     (OUTPUT / 'results.json').write_text(json.dumps(record, indent=2, default=float))
     print(f'\nresults: {OUTPUT / "results.json"}')
-    print(f"\n{sum(results)}/{len(results)} checks passed")
-    sys.exit(0 if all(results) else 1)
+    finish()
 
 
 if __name__ == '__main__':

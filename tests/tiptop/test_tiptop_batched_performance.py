@@ -19,7 +19,7 @@ oversampling), TipTorch's on fov pixels.
 
 Requirements: the astro-tiptop checkouts at `TipTop_path` of project_config.json, the local VLT pupil FITS, a CUDA device, many cores
 for the cpu mode. Runtime ~10 min. Results: tests/runs/performance/batched_performance.{json,md,png,svg}.
-Run: python tests/test_tiptop_batched_performance.py [--repeats 5] [--tiptop-repeats 2] [--tiptop-modes sequential threads processes cpu] [--merge]
+Run: python tests/tiptop/test_tiptop_batched_performance.py [--repeats 5] [--tiptop-repeats 2] [--tiptop-modes sequential threads processes cpu] [--merge]
                                                       [--threads 4] [--processes 4] [--cpu-workers 32] [--fov 100]
 """
 

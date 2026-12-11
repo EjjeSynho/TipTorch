@@ -59,7 +59,7 @@ from data_processing.NFM_bundle import install_calibrator
 #   trainer                   learning rate, epochs / patience of the pretraining (on the standardized fits) and the training, NaN recovery
 #                             lambda_step: 1 runs the PSF model at all wavelengths at once (~52 GB of GPU memory for batches of 16), N > 1 in
 #                             N interleaved wavelength subsets, one at a time (~20 GB for 3; same loss and gradients, see
-#                             tests/test_lambda_sets_equivalence.py)
+#                             tests/test_NFM_trainer.py)
 #   loss                      PSF loss, see NFMCalibratorTrainer / BalancedPSFLoss. "balanced" (asinh-compressed, radially weighted, with the linear
 #                             MSE term mse_weight restoring the peak and the per-wavelength peak_weight term) is also the fitter's loss: keep its
 #                             parameters equal to PSF_LOSS_CFG in STD_fitter.py. r_max = 40: beyond it the model's seeing halo is systematically

@@ -2,7 +2,7 @@
 CPU checks for the TIPTOP bridge helpers in `tiptorch.tools.tiptop_integration`: jitter covariance algebra and TipTorch's jitter
 kernel rotation, nm² to mas conversion, the batched PSF metrics and the pupil / PSD-grid helpers. No AO configuration or data
 cache is needed. The P3-style PSD members of `TipTorch` (TiltFilter, ExtraErrorPSD, FocusErrorPSD, WindShakePSD) are checked
-against P3 itself in `tests/PSD_comparison_with_P3.py`. Run with `python tests/test_tiptop_integration.py` (the TipTop env has no pytest).
+against P3 itself in `tests/tiptop/PSD_comparison_with_P3.py`. Run with `python tests/test_tiptop_integration.py` (the TipTop env has no pytest).
 """
 
 from types import SimpleNamespace

@@ -28,11 +28,7 @@ from tiptorch.managers.config_manager import MultipleTargetsInDifferentObservati
 from tiptorch.PSF_models.NFM_wrapper import PSFModelNFM
 
 device = torch.device(sys.argv[1]) if len(sys.argv) > 1 else torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
-results = []
-
-def check(name, ok, info=''):
-    results.append(ok)
-    print(f"[{'PASS' if ok else 'FAIL'}] {name}" + (f'  ({info})' if info else ''))
+from _common import check, finish
 
 
 # 1. Grouping ------------------------------------------------------------------------------------------------------------------
@@ -120,5 +116,4 @@ sc = ring_score(prof, coh)
 check('nominal-vs-scaled model residual shows the ring at the scaled k_c', abs(sc['kc_fraction'] - frac_expected) < 0.03 and sc['coherence'] > 0.9,
       f"ring at {100 * sc['kc_fraction']:.1f} % (expected {100 * frac_expected:.1f} %), amp {sc['ring_amp']:.2f}")
 
-print(f"\n{sum(results)} / {len(results)} checks passed")
-sys.exit(0 if all(results) else 1)
+finish()

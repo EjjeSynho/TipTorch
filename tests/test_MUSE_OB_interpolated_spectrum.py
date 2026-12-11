@@ -35,9 +35,7 @@ from tools.observations import MUSEObservation
 OUTPUT = Path(__file__).resolve().parent / 'runs' / 'OB_interpolated_spectrum'
 DATA   = Path(project_settings['MUSE_data_folder']) / 'quasars/J0259'
 
-results = []
-def check(name, ok, info=''):
-    results.append(bool(ok)); print(f"[{'PASS' if ok else 'FAIL'}] {name}" + (f'  ({info})' if info else ''), flush=True)
+from _common import check, finish
 
 
 def synchronize(device):
@@ -186,8 +184,7 @@ def main():
 
     (OUTPUT / 'results.json').write_text(json.dumps(record, indent=2))
     print(f'\nresults: {OUTPUT / "results.json"}')
-    print(f"\n{sum(results)}/{len(results)} checks passed")
-    sys.exit(0 if all(results) else 1)
+    finish()
 
 
 if __name__ == '__main__':

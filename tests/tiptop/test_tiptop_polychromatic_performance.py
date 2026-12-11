@@ -20,7 +20,7 @@ modes include the pool start-up (cold workers), as a user would run them; TipTor
 
 Requirements: the astro-tiptop checkouts at `TipTop_path` of project_config.json, the local VLT pupil FITS, a CUDA device, ~15 GB of
 host memory for TIPTOP's cube. Runtime ~20 min. Results: tests/runs/performance/polychromatic_performance.{json,md,png,svg}.
-Run: python tests/test_tiptop_polychromatic_performance.py [--repeats 5] [--tiptop-repeats 1] [--tiptop-modes chunks single] [--merge]
+Run: python tests/tiptop/test_tiptop_polychromatic_performance.py [--repeats 5] [--tiptop-repeats 1] [--tiptop-modes chunks single] [--merge]
                                                             [--chunk-vram 20] [--processes 4] [--cpu-chunks 120] [--cpu-workers 32] [--batch 256] [--fov 100]
 """
 

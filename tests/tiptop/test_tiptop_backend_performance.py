@@ -1,6 +1,6 @@
 """
 Runtime of TIPTOP with its P3 backend (`tiptop.baseSimulation`) against TIPTOP with the integrated TipTorch backend
-(`tiptop.TipTorchSimulation`) on the perfTest configurations of `tests/test_tiptop_visual_comparison.py`, without the figures:
+(`tiptop.TipTorchSimulation`) on the perfTest configurations of `tests/tiptop/test_tiptop_visual_comparison.py`, without the figures:
 
     SCAO  - ERIS.ini      VLT 8 m, 1.65 um, 14 mas pixels, no LO loop
     MCAO  - MAVIStest.ini VLT 8 m, 8 LGS, 3 NGS, 9 science pointings at 550 nm, 7 mas pixels
@@ -13,7 +13,7 @@ backends run on the GPU of the project config (P3 / MASTSEL through cupy on the 
 
 Requirements: the astro-tiptop checkouts at `TipTop_path` of project_config.json (branch tipTorch2 of TIPTOP for TipTorchSimulation.py,
 its `tiptop/data` FITS files for METIS) and a CUDA device. Runtime about 5 minutes (dominated by P3: MAVIStest ~15 s, METIS ~10 s per run).
-Results: tests/runs/performance/backend_performance.{json,md,png,svg}. Run: python tests/test_tiptop_backend_performance.py [--repeats N] [--cases ERIS ...]
+Results: tests/runs/performance/backend_performance.{json,md,png,svg}. Run: python tests/tiptop/test_tiptop_backend_performance.py [--repeats N] [--cases ERIS ...]
 """
 
 import argparse

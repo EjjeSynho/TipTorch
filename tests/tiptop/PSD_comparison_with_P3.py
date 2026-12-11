@@ -21,7 +21,7 @@ Requirements: the `TipTop` conda env (P3 installed with CuPy), the MUSE LTAO par
 in the TipTorch data folder, and the astro-tiptop checkouts (`TipTop_path` in project_config.json) for the wind-shake
 temporal PSD FITS and the perfTest configurations. Runtime about one minute on a GPU.
 
-Run `python tests/PSD_comparison_with_P3.py` for the checks and the figures (saved to tests/runs/PSD_comparison/, shown
+Run `python tests/tiptop/PSD_comparison_with_P3.py` for the checks and the figures (saved to tests/runs/PSD_comparison/, shown
 unless `--no-plots` is given), or execute the `#%%` cells interactively. The `test_*` functions also work under pytest.
 """
 
@@ -50,7 +50,7 @@ for repo in ('TIPTOP', 'P3', 'MASTSEL', 'SYMAO', 'SEEING'): # the astro-tiptop c
 PATH_INI      = DATA_FOLDER / 'parameter_files' / 'muse_ltao.ini'
 WIND_PSD_FILE = ASTRO_TIPTOP / 'TIPTOP' / 'tiptop' / 'data' / 'morfeo_windshake8ms_psd_2022_1k.fits'
 PERF_TEST     = ASTRO_TIPTOP / 'TIPTOP' / 'tiptop' / 'perfTest'
-OUTPUT        = (Path(__file__).resolve().parent if '__file__' in globals() else Path.cwd()) / 'runs' / 'PSD_comparison'
+OUTPUT        = (Path(__file__).resolve().parents[1] if '__file__' in globals() else Path.cwd()) / 'runs' / 'PSD_comparison'
 SHOW_PLOTS    = '--no-plots' not in sys.argv
 
 PSD_TERMS      = ['fitting', 'aliasing', 'WFS noise', 'spatio-temporal', 'chromatism', 'diff. refract']

@@ -42,9 +42,7 @@ OUTPUT   = Path(__file__).resolve().parent / 'runs' / 'interpolated_spectrum'
 N_SPARSE = 5     # control wavelengths of the splines (the sparse grid the model is built on)
 DEFECT   = 20    # a second difference of the exact cube along λ above DEFECT x its median is a step or a kink
 
-results = []
-def check(name, ok, info=''):
-    results.append(bool(ok)); print(f"[{'PASS' if ok else 'FAIL'}] {name}" + (f'  ({info})' if info else ''), flush=True)
+from _common import check, finish
 
 
 def build_model(fov, device):
@@ -313,9 +311,8 @@ def main():
     plot_errors(λ_nm, errors_by_label, change, OUTPUT / 'errors_vs_wavelength.png')
     print(f'\nresults: {OUTPUT / "results.json"}, {OUTPUT / "errors_vs_wavelength.png"}')
 
-    print(f"\n{sum(results)}/{len(results)} checks passed")
     model.cleanup()
-    sys.exit(0 if all(results) else 1)
+    finish()
 
 
 if __name__ == '__main__':

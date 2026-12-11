@@ -1,7 +1,7 @@
 """
 Summary figure of the TIPTOP vs TipTorch performance tests from their JSON records in tests/runs/performance/ (backend, polychromatic
 and batched tests): one panel per test with the median run times (log scale) and the speed-ups, plus a combined markdown table, for
-presentations. Run after the tests: python tests/plot_tiptop_performance.py  ->  tests/runs/performance/summary.{png,svg,md}
+presentations. Run after the tests: python tests/tiptop/plot_tiptop_performance.py  ->  tests/runs/performance/summary.{png,svg,md}
 """
 
 import json
