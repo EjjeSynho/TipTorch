@@ -20,6 +20,9 @@ amd_aocl_wheels
 # Virtual environment of the uv / pip installation (README)
 .venv/
 
+# The user's own notebooks and scripts (README): never touched by `git pull`
+research/
+
 # Build / distribution artifacts
 dist/
 build/

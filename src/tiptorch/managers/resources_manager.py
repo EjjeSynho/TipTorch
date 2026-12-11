@@ -76,6 +76,20 @@ def _gdrive_download_url(url_or_id: str) -> str:
     return f"https://drive.google.com/uc?export=download&id={file_id}"
 
 
+def _check_registry(registry: dict) -> None:
+    """
+    Raises ValueError for a registry the packs cannot be installed from: no packs, or a pack without its archive name, SHA-256 or
+    download URL, e.g. the registry build_registry writes for archives that were never uploaded.
+    """
+    packs = registry.get("packs") if isinstance(registry, dict) else None
+    if not isinstance(packs, dict) or not packs:
+        raise ValueError("the registry lists no resource packs")
+    incomplete = [f"'{name}' ({field})" for name, entry in packs.items() for field in ("file", "sha256", "url")
+                  if not (isinstance(entry, dict) and entry.get(field))]
+    if incomplete:
+        raise ValueError("incomplete registry entries: " + ", ".join(incomplete))
+
+
 # ══════════════════════════════════════════════════════════════
 #  DEVELOPER TOOLS - packing & registry management
 # ══════════════════════════════════════════════════════════════
@@ -88,6 +102,9 @@ def pack_all(output_dir: Path | None = None, overwrite: bool = False) -> list[Pa
     Each archive contains:
       - every file listed in the ``.txt`` (stored under its relative path)
       - the ``.txt`` list itself (under ``resource_packs/<name>.txt``)
+
+    A listed file that is missing is skipped with a warning. A list none of whose files exists raises FileNotFoundError before any
+    archive of it is written: such an archive would install nothing but its list, which then marks the pack as installed.
 
     Returns a list of created ZIP paths.
     """
@@ -111,26 +128,28 @@ def pack_all(output_dir: Path | None = None, overwrite: bool = False) -> list[Pa
             continue
 
         entries = _parse_pack_list(txt)
+        present = [rel for rel in entries if (CACHE_PATH / rel).is_file()]
+        for rel in entries:
+            if rel not in present:
+                logging.warning("Listed but missing, skipped: %s", CACHE_PATH / rel)
+        if not present:
+            raise FileNotFoundError(f"None of the {len(entries)} file(s) listed in {txt} exists under {CACHE_PATH}: '{name}' is not packed.")
 
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-            for rel in entries:
-                src = CACHE_PATH / rel
-                if src.is_file():
-                    zf.write(src, arcname=rel)
-                else:
-                    logging.warning("Listed but missing, skipped: %s", src)
+            for rel in present:
+                zf.write(CACHE_PATH / rel, arcname=rel)
 
             # Include the pack-list inside the archive
             zf.write(txt, arcname=f"resource_packs/{txt.name}")
 
-        logging.info("Packed %s (%d entries, %d bytes)",
-                     zip_path, len(entries), zip_path.stat().st_size)
+        logging.info("Packed %s (%d of %d listed files, %d bytes)",
+                     zip_path, len(present), len(entries), zip_path.stat().st_size)
         created.append(zip_path)
 
     return created
 
 
-def build_registry(scan_dir: Path | None = None) -> Path:
+def build_registry(scan_dir: Path | None = None, urls: dict | None = None) -> Path:
     """
     Scan *scan_dir* (default: TEMP_DIR) for ``.zip`` archives produced by
     ``pack_all`` and write a ``registry.json`` next to them.
@@ -138,25 +157,67 @@ def build_registry(scan_dir: Path | None = None) -> Path:
     Each entry contains:
       - ``sha256``  - hex digest of the archive
       - ``file``    - archive filename
-      - ``url``     - empty string placeholder (developer fills in GDrive link)
+      - ``url``     - GDrive link of the archive: *urls* [pack name], else the one of the registry this call replaces
+                      (*scan_dir*/registry.json), else of the registry shipped with the package. A kept link stays right only when the
+                      new archive is uploaded as a new version of the same GDrive file. Empty when no link is known.
+
+    A registry with an empty ``url`` must not be uploaded: no pack can be installed from it (fetch_registry rejects it). It is
+    reported with a warning, and check_registry_for_upload verifies the file before the upload.
 
     Returns the path to the written registry file.
     """
     from tiptorch._config import TEMP_DIR
     scan = scan_dir or TEMP_DIR
+    out  = scan / "registry.json"
     reg: dict = {"version": 1, "packs": {}}
+
+    shipped  = Path(__file__).resolve().parents[1] / "_resources" / "registry.json"
+    previous = [_read_packs(out), _read_packs(shipped)]
+    def known_url(name: str) -> str:
+        return next((packs[name]["url"] for packs in previous if isinstance(packs.get(name), dict) and packs[name].get("url")), "")
 
     for zp in sorted(scan.glob("*.zip")):
         reg["packs"][zp.stem] = {
             "file":   zp.name,
             "sha256": f"sha256:{_sha256(zp)}",
-            "url":    "",  # <-- developer fills in GDrive file ID after upload
+            "url":    (urls or {}).get(zp.stem) or known_url(zp.stem),
         }
 
-    out = scan / "registry.json"
     out.write_text(json.dumps(reg, indent=2), "utf-8")
     logging.info("Registry written to %s (%d pack(s))", out, len(reg["packs"]))
+
+    kept = [name for name, entry in reg["packs"].items() if entry["url"] and name not in (urls or {})]
+    if kept:
+        logging.info("Links kept from the previous registry for %s: upload these archives as new versions of the same GDrive files, "
+                     "or set the new links in %s.", ", ".join(kept), out)
+    missing = [name for name, entry in reg["packs"].items() if not entry["url"]]
+    if missing or not reg["packs"]:
+        logging.warning("%s is NOT ready for upload: %s.", out,
+                        "no download link for " + ", ".join(missing) if missing else "no archives found")
     return out
+
+
+def check_registry_for_upload(registry_path: Path | None = None) -> None:
+    """
+    To run before a registry (default: TEMP_DIR/registry.json) and its archives are uploaded: raises unless every pack has its download
+    link and SHA-256, and the archive next to the registry has that SHA-256 and holds files other than its pack-list.
+    """
+    from tiptorch._config import TEMP_DIR
+    path = Path(registry_path) if registry_path is not None else TEMP_DIR / "registry.json"
+    registry = json.loads(path.read_text("utf-8"))
+    _check_registry(registry)
+
+    for name, entry in registry["packs"].items():
+        zip_path = path.parent / entry["file"]
+        if not zip_path.is_file():
+            raise FileNotFoundError(f"'{name}': archive {zip_path} not found next to the registry.")
+        if f"sha256:{_sha256(zip_path)}" != entry["sha256"]:
+            raise ValueError(f"'{name}': {zip_path} does not have the SHA-256 of the registry. Run build_registry again.")
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            content = [m.filename for m in zf.infolist() if not m.is_dir() and not m.filename.startswith("resource_packs/")]
+        if not content:
+            raise ValueError(f"'{name}': {zip_path} holds nothing but its pack-list. Run pack_all(overwrite=True) again.")
+        logging.info("'%s' is ready for upload: %d file(s), %d bytes", name, len(content), zip_path.stat().st_size)
 
 
 # ══════════════════════════════════════════════════════════════
@@ -167,7 +228,8 @@ def fetch_registry(refresh: bool = False, timeout: float = 30) -> dict:
     """
     The registry of the resource packs (``registry_url`` of project_config.json), as a dict. A copy is kept in TEMP_DIR/registry.json:
     refresh=False reads it when it exists, refresh=True downloads the current registry. The copy is replaced only by a download that
-    parses, so a failed or broken download keeps the previous one.
+    parses and is complete (_check_registry), so a failed or broken download, or a registry uploaded without its download links,
+    raises and keeps the previous copy.
     """
     from tiptorch._config import REGISTRY_URL, TEMP_DIR
     if not REGISTRY_URL:
@@ -192,7 +254,11 @@ def fetch_registry(refresh: bool = False, timeout: float = 30) -> dict:
             )
         finally:
             pooch_logger.setLevel(pooch_level)
-        json.loads(download.read_text("utf-8")) # raises on anything but a registry (e.g. an HTML error page)
+        try:
+            _check_registry(json.loads(download.read_text("utf-8"))) # raises on anything but a usable registry (e.g. an HTML error page)
+        except ValueError as e:
+            download.unlink(missing_ok=True)
+            raise ValueError(f"The registry of the TipTorch resource packs published at 'registry_url' cannot be used: {e}") from e
         download.replace(cached)
     return json.loads(cached.read_text("utf-8"))
 
@@ -316,8 +382,13 @@ def sync_resource_packs(force: bool = False) -> None:
     try:
         remote = fetch_registry(refresh=True).get("packs", {})
     except Exception as e:
-        warnings.warn(f"Could not reach the registry of the TipTorch resource packs ({type(e).__name__}): the installed packs are "
-                      "used without update.")
+        # With a pack missing, the check above is not skipped at the next import: the download is tried again there
+        missing = [name for name in installed if not is_installed(name)]
+        if not any(RESOURCE_PACKS_DIR.glob("*.txt")):
+            missing = ["all"]
+        warnings.warn(f"Could not get the registry of the TipTorch resource packs ({type(e).__name__}: {e}). The installed packs are "
+                      "used without update." + (f" Not installed: {', '.join(missing)}. The instrument files or the calibrator of a "
+                      "missing pack are not available; the download is tried again at the next import." if missing else ""))
         return
 
     failed = []
@@ -349,13 +420,14 @@ def sync_resource_packs(force: bool = False) -> None:
 # # 1. Create ZIP archives from every .txt pack-list in resource_packs/
 # zips = pack_all(overwrite=True)
 
-# # 2. Build registry.json next to the ZIPs (in temp/)
+# # 2. Build registry.json next to the ZIPs (in temp/). The GDrive links are kept from the previous registry.
 # reg_path = build_registry()
 
-# # 3. Upload the ZIPs and registry.json to GDrive manually, then:
-# #    a) Open the generated registry.json
-# #    b) Fill in the "url" fields with GDrive file IDs
-# #    c) Re-upload the updated registry.json
-# #    d) Paste its GDrive file ID into REGISTRY_GDRIVE_ID at the top of this file
+# # 3. Upload the ZIPs to GDrive manually:
+# #    a) as new versions of the existing files ("Manage versions"): the links of the registry stay right, or
+# #    b) as new files: set their links in the "url" fields of registry.json (or build_registry(urls={name: link}))
+
+# # 4. Verify the registry and the ZIPs, then upload registry.json as a new version of the file 'registry_url' points to
+# check_registry_for_upload(reg_path)
 
 

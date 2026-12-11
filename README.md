@@ -109,6 +109,9 @@ pip install -e .                           # conda or pip, in the activated envi
 
 The instrument files and calibrators in `~/.tiptorch` update by themselves: TipTorch checks for new versions when it is imported, once a day.
 
+Keep your own notebooks and scripts in a `research/` folder of the repository (create it; copy an example there to start from): git
+ignores it, so `git pull` never touches or conflicts with them. A notebook of `examples/` edited in place can block the update.
+
 
 ## Settings and data
 
