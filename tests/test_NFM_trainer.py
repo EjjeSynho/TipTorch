@@ -7,6 +7,8 @@ configs, stored by build_dataset_cache); the trainer is evaluated on a mixed sub
   - every batch holds a single k_c group (KcGroupBatchSampler) and the configs merge without error,
   - run_model rebuilds the model grids (Update(grids=True)) exactly when the k_c of the batch changes, and the model's k_c follows
     the batch's group,
+  - after a switch from the nominal k_c to a mismatched batch, the rebuilt model gives the PSFs of a model built from that batch's
+    configs (same inputs),
   - the validation loss is finite and a backward pass through a mismatched batch gives finite gradients.
 
 Wavelength sets (`trainer.lambda_step`): with lambda_step > 1 the PSF model runs on interleaved wavelength subsets, one at a time, to
@@ -20,6 +22,7 @@ Requires the dataset cache of the config's regime (muse_STD_stars_dataset.pt for
 Run:  python tests/test_NFM_trainer.py [cuda:N]
 """
 import sys, json, tempfile
+from copy import deepcopy
 from pathlib import Path
 
 import numpy as np
@@ -30,7 +33,7 @@ sys.path.insert(0, str(ROOT / 'datasets' / 'MUSE_STD_dataset'))
 
 from tiptorch._config import WEIGHTS_FOLDER
 from STD_dataset_utils import kc_fraction_from_config
-from machine_learning.calibrators.NFM_calibrator import build_NFM_trainer, release_gpu_memory, load_STD_dataset
+from machine_learning.calibrators.NFM_calibrator import build_NFM_trainer, build_PSF_model, release_gpu_memory, load_STD_dataset
 
 device = torch.device(sys.argv[1]) if len(sys.argv) > 1 else torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
 
@@ -98,6 +101,36 @@ grads_ok = all(torch.isfinite(p.grad).all().item() for p in trainer.calibrator.p
 check('backward pass through a mismatched batch: finite loss and gradients', np.isfinite(loss.item()) and grads_ok, f'loss {loss.item():.4f}, batch of {len(idxs_b)}')
 del PSF_data_b, tel_b, fit_b, config_b, idxs_b, x_pred, x_dict, loss
 trainer.calibrator.zero_grad(set_to_none=True)
+release_gpu_memory()
+
+# What the rebuilds rebuild: after a switch from the nominal k_c to the one of a mismatched batch, the trainer's model gives the PSFs of a
+# model built from that batch's configs, for the inputs run_model passes
+class _Recorder:
+    ''' The trainer's PSF model, recording the inputs run_model passes to it '''
+    def __init__(self, inner): self.inner, self.x_dict = inner, None
+    def __getattr__(self, name): return getattr(self.inner, name)
+    def __call__(self, x_dict, **kwargs):
+        self.x_dict = {k: v.detach().clone() for k, v in x_dict.items()}
+        return self.inner(x_dict, **kwargs)
+
+trainer.calibrator.eval()
+with torch.no_grad():
+    _, tel_b, _, config_b, idxs_b = next(iter(trainer._make_loader(np.flatnonzero(groups == 0), shuffle=False)))
+    trainer.run_model(trainer._predict(tel_b)[1], config_b, idxs_b, lambda_ids) # back to the nominal k_c
+    _, tel_b, _, config_b, idxs_b = next(iter(trainer._make_loader(np.flatnonzero(groups == groups.max()), shuffle=False)))
+    trainer.PSF_model = _Recorder(trainer.PSF_model)
+    try:
+        PSF_switched = trainer.run_model(trainer._predict(tel_b)[1], config_b, idxs_b, lambda_ids)
+    finally:
+        recorded, trainer.PSF_model = trainer.PSF_model.x_dict, trainer.PSF_model.inner
+    kc_switched = float(model.kc)
+    fresh = build_PSF_model(deepcopy(config_b), cfg['model'], device)
+    PSF_fresh = fresh(recorded, update_params=False)
+rel = ((PSF_switched - PSF_fresh).abs().amax() / PSF_fresh.abs().amax()).item()
+check('after a k_c switch the rebuilt model gives the PSFs of a model built from the batch configs',
+      rel < 1e-5 and np.isclose(kc_switched, float(fresh.model.kc)) and not np.isclose(kc_switched, kc_nominal),
+      f'k_c {kc_nominal:.4f} -> {kc_switched:.4f} 1/m (fresh {float(fresh.model.kc):.4f}), max |diff| / peak = {rel:.1e}')
+del tel_b, config_b, idxs_b, recorded, PSF_switched, PSF_fresh, fresh
 release_gpu_memory()
 
 
