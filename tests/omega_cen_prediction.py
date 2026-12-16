@@ -12,13 +12,13 @@ of the data and of the model are compared: peak and FWHM error per wavelength (w
 Requires the ω Cen data of project_config.json (MUSE_data_folder/omega_cluster: raw_data, reduced_cubes, cached_cubes, metadata/HST_srcs_*.csv)
 and a GPU. In one batch (700 sources x 7 wavelengths x 111 px PSFs) the fit takes ~90 GB; with less free memory, or with --memory-limit, the
 sources are simulated in batches with the same results (tools/batched_rendering.py). ~4 min per cube in 'predicted' mode, ~12 min in 'fitted'.
-Reference (2026-12-16, calibrator installed on 2026-12-01, 'predicted', catalogs with every star of the field: 665-792 sources per cube),
-mean |peak error| / FWHM error: 3.0 / 3.6 % on DATACUBEFINALexpcombine_20200224T050448_7388e773, .303 4.8 / 5.3, .337 9.6 / 11.6,
-.345 9.7 / 12.8, .871 11.2 / 4.1 % (mean 7.6 / 7.5 %). The other three cubes say less about the calibrator: .821 16.7 / 20.3,
-fb6f4016 (NGC 0104) 10.9 / 15.6, d33feab3 (NGC 6441) 9.3 / 3.4 %.
-The numbers depend on the catalog: with a third to a half of the stars missing (the catalogs before 2026-12-16) the stacked peak error
-came out lower (.303 4.0, d33feab3 6.3 %) and the per-source errors higher, the light of the missing stars being shared between the
-background and the neighbours.
+Reference (2026-12-16, calibrator installed on 2026-12-01, 'predicted', catalogs of HST_pipeline.py with every star of the field: 665-795
+sources per cube), mean |peak error| / FWHM error: 2.9 / 3.6 % on DATACUBEFINALexpcombine_20200224T050448_7388e773, .303 4.8 / 5.3,
+.337 9.6 / 11.6, .345 10.7 / 13.6, .871 11.2 / 4.1 % (mean 7.9 / 7.6 %). The other three cubes say less about the calibrator: .821 16.6 / 20.2,
+fb6f4016 (NGC 0104) 8.6 / 8.0, d33feab3 (NGC 6441) 9.5 / 3.6 %.
+The numbers depend on the catalog as much as on the calibrator: a re-aligned catalog (positions < 1 mas apart) moved .345 by 1 point, and
+8 mas moved fb6f4016 from 10.9 / 15.6 %. The catalogs before 2026-12-16, with a third to a half of the stars missing, gave stacked
+errors within 2 points of these on the five cubes above (lower or higher) and higher per-source errors on five of the eight.
 A retrained calibrator of the same config moves the five-cube mean by ~1 point (6.2-8.2 % over four trainings).
 
 The background matters as much as the PSF here: the field is crowded and the pedestal is 5-15 % of the stacked peak. It is estimated in two
