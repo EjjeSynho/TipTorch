@@ -12,6 +12,7 @@ import torch
 from tiptorch.MUSE import MUSEObservation
 from tiptorch._config import project_settings
 from datasets.MUSE_STD_dataset.STD_dataset_utils import MatchRawWithCubes
+from datasets.NFM_globular_clusters.HST_catalog import load_sources
 
 if 'get_ipython' in globals():
     get_ipython().run_line_magic('reload_ext', 'autoreload')
@@ -52,17 +53,11 @@ ob
 
 
 # %% 2. Load the HST catalog and inspect the field
-hst_catalog = pd.read_csv(metadata_folder / f'HST_srcs_{cube_path.stem}.csv').set_index('ID').dropna()
-sources = hst_catalog[['x, [asec]', 'y, [asec]', 'flux (total, normalized)']].copy()
-sources.columns = ['x_peak', 'y_peak', 'peak_value']
-# HST offsets from the field centre in arcseconds, MUSE pixels of 25 mas.
-sources[['x_peak', 'y_peak']] = sources[['x_peak', 'y_peak']] / 0.025 + ob.field_center
-sources['weight'] = 1.0
-sources['HST ID'] = sources.index
-if not pd.api.types.is_integer_dtype(sources.index):
-    # Keep labels such as R0012465 as names. MUSEObservation needs integer IDs.
-    sources['name'] = sources.index.astype(str)
-    sources.index = pd.RangeIndex(len(sources), name='ID')
+# Every HST star with a position on the valid field (stars closer than a pixel are merged). The catalog also holds the stars just
+# outside the field: outside='simulate' adds them, but their fluxes are not constrained yet. See datasets/NFM_globular_clusters/HST_catalog.py.
+catalog_path = metadata_folder / f'HST_srcs_{cube_path.stem}.csv'
+hst_catalog = pd.read_csv(catalog_path).set_index('ID')  # photometry for the diagnostics, NaN where HST has no measurement
+sources = load_sources(catalog_path, ob.field_center, ob.valid_mask)
 
 # sources = sources.nlargest(200, 'peak_value')
 ob.sources_table = sources
@@ -149,6 +144,8 @@ for band, pivot in {'F606W': 592., 'F625W': 631., 'F814W': 806.}.items():
         continue
     muse_flux = np.array([np.interp(pivot, spectra_sparse.index, spectra_sparse[ID]) for ID in spectra_sparse])
     hst_flux = hst[band].to_numpy(dtype=float)
+    measured = np.isfinite(hst_flux)  # stars without a measurement in this band
+    muse_flux, hst_flux = muse_flux[measured], hst_flux[measured]
     quintiles = np.array_split(np.argsort(-hst_flux), 5)
     ratios = np.array([np.median(muse_flux[q] / hst_flux[q]) for q in quintiles])
     rows[f'{band} ({pivot:.0f} nm)'] = [*ratios / ratios[0], 100 * np.mean(muse_flux <= 0)]

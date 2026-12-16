@@ -26,6 +26,7 @@ from tqdm import tqdm
 
 from tiptorch._config import project_settings
 from MUSE_STD_dataset.STD_dataset_utils import MatchRawWithCubes, FindDuplicatesFITS
+from NFM_globular_clusters.HST_catalog import FIELD_MARGIN, add_brightness, select_field
 
 MUSE_DATA_FOLDER = Path(project_settings["MUSE_data_folder"])
 
@@ -458,11 +459,8 @@ x_muse = df_MUSE_sources['x'].values
 y_muse = df_MUSE_sources['y'].values
 
 
-eps = -0.1 # margin to account for the MUSE field of view
-df_HST_sources_filtered = df_HST_sources_filtered[df_HST_sources_filtered['x'] <  3.75+eps]
-df_HST_sources_filtered = df_HST_sources_filtered[df_HST_sources_filtered['x'] > -3.75-eps]
-df_HST_sources_filtered = df_HST_sources_filtered[df_HST_sources_filtered['y'] <  3.75+eps]
-df_HST_sources_filtered = df_HST_sources_filtered[df_HST_sources_filtered['y'] > -3.75-eps]
+# The field and FIELD_MARGIN around it: the halos of the stars just outside reach into the field
+df_HST_sources_filtered = select_field(df_HST_sources_filtered, FIELD_MARGIN, x='x', y='y')
 df_HST_sources_filtered = df_HST_sources_filtered.sort_values(by='flux', ascending=False)
 
 x_hst_sel = df_HST_sources_filtered['x'].to_numpy()
@@ -539,6 +537,9 @@ for filter_name in df_mag.columns:
 df_HST_sources_filtered.rename(columns={'flux': 'flux (total, normalized)'}, inplace=True)
 df_HST_sources_filtered.rename(columns={'x': 'x, [asec]'}, inplace=True)
 df_HST_sources_filtered.rename(columns={'y': 'y, [asec]'}, inplace=True)
+# One brightness for every star, with the missing filters predicted from the others (HST_catalog.add_brightness)
+df_HST_sources_filtered = add_brightness(df_HST_sources_filtered, df_mag, df_flux)
+df_HST_sources_filtered = df_HST_sources_filtered.sort_values('flux (MUSE band)', ascending=False, na_position='last')
 
 try:
     df_HST_sources_filtered.to_csv(fname := data_folder / f'../metadata/HST_srcs_{cube_path.stem}.csv', index=True, index_label='ID')

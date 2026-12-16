@@ -843,8 +843,9 @@ def extract_ROIs(image, sources, box_size=20, max_nan_fraction=0.3):
         x_max_roi = x_min_roi + (x_max_img - x_min_img)
         y_max_roi = y_min_roi + (y_max_img - y_min_img)
 
-        # Copy image data into the padded ROI
-        roi[:, y_min_roi:y_max_roi, x_min_roi:x_max_roi] = image[:, y_min_img:y_max_img, x_min_img:x_max_img]
+        # Copy image data into the padded ROI. A box entirely outside the image stays NaN (negative extents would wrap the slices)
+        if x_max_img > x_min_img and y_max_img > y_min_img:
+            roi[:, y_min_roi:y_max_roi, x_min_roi:x_max_roi] = image[:, y_min_img:y_max_img, x_min_img:x_max_img]
         
         # Filter out ROIs with too many NaNs
         if torch_flag:

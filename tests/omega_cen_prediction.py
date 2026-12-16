@@ -10,11 +10,15 @@ of the data and of the model are compared: peak and FWHM error per wavelength (w
                                          [--out results.json] [--max-peak-err 6]
 
 Requires the ω Cen data of project_config.json (MUSE_data_folder/omega_cluster: raw_data, reduced_cubes, cached_cubes, metadata/HST_srcs_*.csv)
-and a GPU. In one batch (509 sources x 7 wavelengths x 111 px PSFs) the fit takes ~65 GB; with less free memory, or with --memory-limit, the
+and a GPU. In one batch (700 sources x 7 wavelengths x 111 px PSFs) the fit takes ~90 GB; with less free memory, or with --memory-limit, the
 sources are simulated in batches with the same results (tools/batched_rendering.py). ~4 min per cube in 'predicted' mode, ~12 min in 'fitted'.
-Reference (2026-11-30, installed calibrator: 3-seed ensemble without wing and anisotropic jitter, 'predicted'), mean |peak error| / FWHM error:
-2.5 / 2.0 % on DATACUBEFINALexpcombine_20200224T050448_7388e773, .303 5.5 / 4.2, .337 8.2 / 8.6, .345 5.9 / 8.2, .871 11.8 / 5.1 % (mean 6.8 / 5.6 %).
-The other three cubes (.821, d33feab3, fb6f4016) keep a background leftover and say little about the calibrator (18.1, 7.5, 6.1 %).
+Reference (2026-12-16, calibrator installed on 2026-12-01, 'predicted', catalogs with every star of the field: 665-792 sources per cube),
+mean |peak error| / FWHM error: 3.0 / 3.6 % on DATACUBEFINALexpcombine_20200224T050448_7388e773, .303 4.8 / 5.3, .337 9.6 / 11.6,
+.345 9.7 / 12.8, .871 11.2 / 4.1 % (mean 7.6 / 7.5 %). The other three cubes say less about the calibrator: .821 16.7 / 20.3,
+fb6f4016 (NGC 0104) 10.9 / 15.6, d33feab3 (NGC 6441) 9.3 / 3.4 %.
+The numbers depend on the catalog: with a third to a half of the stars missing (the catalogs before 2026-12-16) the stacked peak error
+came out lower (.303 4.0, d33feab3 6.3 %) and the per-source errors higher, the light of the missing stars being shared between the
+background and the neighbours.
 A retrained calibrator of the same config moves the five-cube mean by ~1 point (6.2-8.2 % over four trainings).
 
 The background matters as much as the PSF here: the field is crowded and the pedestal is 5-15 % of the stacked peak. It is estimated in two
@@ -43,6 +47,7 @@ from tiptorch.tools.utils import FitMoffat2D_astropy
 from tools.observations import MUSEObservation
 from tools.multisources import extract_ROIs
 from datasets.MUSE_STD_dataset.STD_dataset_utils import MatchRawWithCubes
+from datasets.NFM_globular_clusters.HST_catalog import load_sources
 
 print = functools.partial(print, flush=True)
 
@@ -75,15 +80,8 @@ def load_observation(cube: str, device, memory_limit=None) -> MUSEObservation:
     if cube_path.stem in BG_PRIORS:
         ob.bg_prior = torch.tensor(BG_PRIORS[cube_path.stem], device=ob.device, dtype=ob.cube_sparse.dtype)
 
-    # Sources from the pre-processed HST table: [arcsec] from the field center -> [pix]
-    table = pd.read_csv(DATA_DIR / f"metadata/HST_srcs_{cube_path.stem}.csv").set_index('ID').dropna()
-    sources = table[['x, [asec]', 'y, [asec]', 'flux (total, normalized)']].copy()
-    sources.columns = ['x_peak', 'y_peak', 'peak_value']
-    sources[['x_peak', 'y_peak']] = sources[['x_peak', 'y_peak']] * 1e3 / 25.0 + ob.field_center
-    sources['weight'] = 1.0
-    if not pd.api.types.is_integer_dtype(sources.index): # catalog labels such as 'R0012465' (d33feab3, fb6f4016): MUSEObservation needs integer IDs
-        sources['name'] = sources.index.astype(str)
-        sources.index   = pd.RangeIndex(len(sources), name='ID')
+    # Every star of the HST table on the valid field (datasets/NFM_globular_clusters/HST_catalog.py)
+    sources = load_sources(DATA_DIR / f"metadata/HST_srcs_{cube_path.stem}.csv", ob.field_center, ob.valid_mask)
     ob.sources_table = sources
     return ob
 
@@ -111,14 +109,19 @@ def solve_fluxes_and_background(ob: MUSEObservation, bg_radius: int = 22, max_pa
 
 
 def stack_metrics(ob: MUSEObservation, data: torch.Tensor, model: torch.Tensor, box: int = 7) -> dict:
-    """ Peak and FWHM errors of the model against the data, from box x box cut-outs around the sources (signed: model - data, in %) """
-    ROIs_D, _, _, _ = extract_ROIs(data,  ob.sources.table, box_size=box)
-    ROIs_M, _, _, _ = extract_ROIs(model, ob.sources.table, box_size=box)
-    D, M = torch.stack(ROIs_D), torch.stack(ROIs_M)   # [N_src, N_wvl, box, box]
+    """
+    Peak and FWHM errors of the model against the data, from box x box cut-outs around the sources of the PSF fit (weight > 0: in the
+    valid field), signed: model - data, in %
+    """
+    table = ob.sources.table[ob.sources.table['weight'].to_numpy(float) > 0]
+    ROIs_D, _, _, ids_D = extract_ROIs(data,  table, box_size=box)
+    ROIs_M, _, _, ids_M = extract_ROIs(model, table, box_size=box)
+    ids, rows_D, rows_M = np.intersect1d(ids_D, ids_M, return_indices=True)
+    D, M = torch.stack(ROIs_D)[rows_D], torch.stack(ROIs_M)[rows_M]   # [N_src, N_wvl, box, box]
 
     # White-light stack over the sources, per wavelength
-    stack_D, stack_M = D.mean(dim=0).cpu().numpy(), M.mean(dim=0).cpu().numpy()
-    peak = (stack_M.max(axis=(-2, -1)).astype(float) / stack_D.max(axis=(-2, -1)).astype(float) - 1.0) * 100.0
+    stack_D, stack_M = D.nanmean(dim=0).cpu().numpy(), M.nanmean(dim=0).cpu().numpy()
+    peak = (np.nanmax(stack_M, axis=(-2, -1)).astype(float) / np.nanmax(stack_D, axis=(-2, -1)).astype(float) - 1.0) * 100.0
 
     def fwhm(img):
         fx, fy, _, _ = FitMoffat2D_astropy(img)
@@ -127,9 +130,10 @@ def stack_metrics(ob: MUSEObservation, data: torch.Tensor, model: torch.Tensor, 
     FWHM = np.array([fwhm(m) / fwhm(d) - 1.0 for d, m in zip(stack_D, stack_M)]) * 100.0
 
     # Spectrally averaged cut-out of every source
-    peak_D, peak_M = D.mean(dim=1).amax(dim=(-2, -1)).cpu().numpy(), M.mean(dim=1).amax(dim=(-2, -1)).cpu().numpy()
+    peak_D  = np.nanmax(D.nanmean(dim=1).cpu().numpy(), axis=(-2, -1))
+    peak_M  = np.nanmax(M.nanmean(dim=1).cpu().numpy(), axis=(-2, -1))
     per_src = np.abs(peak_M - peak_D) / (np.abs(peak_D) + 1e-10) * 100.0
-    flux    = np.clip(np.asarray(ob.sources.table['peak_value'].values, dtype=float)[:len(per_src)], 0.0, None)
+    flux    = np.clip(table['peak_value'].to_numpy(float)[ids], 0.0, None)
 
     return {
         'peak_err_mean_abs':          float(np.abs(peak).mean()),

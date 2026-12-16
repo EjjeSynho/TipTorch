@@ -37,6 +37,7 @@ from tiptorch._config import default_device, project_settings
 from data_processing.MUSE_data_utils import LoadCachedDataMUSE
 from MUSE_STD_dataset.STD_dataset_utils import FindDuplicatesFITS, MatchRawWithCubes
 from tools.multisources import DetectSources
+from NFM_globular_clusters.HST_catalog import FIELD_MARGIN, add_brightness, resolve_shared_matches, select_field
 
 # Using HACKS + HUGS datasets: https://archive.stsci.edu/hlsp/hacks, https://archive.stsci.edu/prepds/hugs/
 
@@ -53,7 +54,7 @@ USE_FLUX_WEIGHTED_ALIGNMENT = True
 APPLY_HACKS_PROPER_MOTION = True
 HACKS_PM_REF_EPOCH = 2010.0
 HACKS_PM_MATCH_RADIUS = 0.10 * u.arcsec
-PROPER_MOTION_CACHE_VERSION = 1
+PROPER_MOTION_CACHE_VERSION = 2 # 2: one HUGS star per HACKS match
 
 MUSE_units = u.Unit("1e-20 erg / (s cm2 Angstrom)")
 
@@ -387,6 +388,8 @@ with fits.open(cube_path, memmap=True) as hdul:
 
 if APPLY_HACKS_PROPER_MOTION:
     df_astro = apply_hacks_proper_motion(df_astro, muse_epoch_jyear)
+    # One HUGS star per HACKS match: the others would land on the matched star (HST_catalog.resolve_shared_matches)
+    df_astro, _ = resolve_shared_matches(df_astro)
 
 coords = SkyCoord(ra=df_astro["RA"].values * u.deg, dec=df_astro["DEC"].values * u.deg)
 radius = (7 * np.sqrt(2) / 2) * u.arcsec * 2
@@ -533,9 +536,8 @@ y_muse = df_MUSE_sources["y"].to_numpy()
 flux_HST_norm = flux_HST / np.max(flux_HST) / flux_ratio_median
 flux_MUSE_norm = flux_MUSE / np.max(flux_HST)
 
-eps = -0.1
-df_HST_sources_filtered = df_HST_sources_filtered[df_HST_sources_filtered["x"].between(-3.75 - eps, 3.75 + eps)]
-df_HST_sources_filtered = df_HST_sources_filtered[df_HST_sources_filtered["y"].between(-3.75 - eps, 3.75 + eps)]
+# The field and FIELD_MARGIN around it: the halos of the stars just outside reach into the field
+df_HST_sources_filtered = select_field(df_HST_sources_filtered, FIELD_MARGIN, x="x", y="y")
 df_HST_sources_filtered = df_HST_sources_filtered.sort_values(by="flux", ascending=False)
 
 x_hst_sel = df_HST_sources_filtered["x"].to_numpy()
@@ -567,6 +569,9 @@ plt.show()
 for filter_name in df_mag.columns:
     rows = df_HST_sources_filtered["_flux_row"].to_numpy(dtype=int)
     df_HST_sources_filtered[filter_name] = df_flux[filter_name].to_numpy()[rows]
+# One brightness for every star, with the missing filters predicted from the others (HST_catalog.add_brightness)
+df_HST_sources_filtered = add_brightness(df_HST_sources_filtered, df_mag, df_flux, rows=df_HST_sources_filtered["_flux_row"])
+df_HST_sources_filtered = df_HST_sources_filtered.sort_values("flux (MUSE band)", ascending=False, na_position="last")
 df_HST_sources_filtered.drop(columns="_flux_row", inplace=True)
 
 df_HST_sources_filtered.rename(
