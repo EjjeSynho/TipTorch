@@ -135,6 +135,9 @@ def main():
     cuda   = device.type == 'cuda'
 
     ob    = load_ob(device)
+    initial_floor = ob.background_floor.clone()
+    check("automatic sparse floor before disentangling", torch.equal(ob.GetBackground().flatten(), initial_floor))
+    ob.background_floor = None # the reference loss below is for a fit to the original cube
     model = ob.PSF_model
     IDs   = ob.sources_table.index.to_numpy()
     print(f"{ob.N_src} sources, {ob.N_wvl} wavelengths, {ob.PSF_size} px PSFs, field {tuple(ob.cube_sparse.shape[-2:])}", flush=True)
@@ -376,6 +379,7 @@ def main():
         L_none = float(ob.loss(field_, w))
         core   = ob.sources.spectra_sparse.clone() # initial spectra: averages over the PSF core
         floor  = ob.EstimateBackgroundFloor(fraction=1e-3, margin=30).clone()
+        check("the automatic floor matches the default estimator", torch.equal(initial_floor, floor))
         inner  = torch.as_tensor(binary_erosion(valid_.squeeze().cpu().numpy(), structure=np.ones((3, 3)), iterations=30), device=device)
         below  = torch.stack([(cube[i][inner] < floor[i]).float().mean() for i in range(N_λ)])
         check("background floor: the level under which 0.1 % of the pixels of the valid field lie", bool(((below > 5e-4) & (below < 2e-3)).all()),
@@ -438,10 +442,69 @@ def main():
     check("robust background: pixels of zero weight are left out of the median", worst(bg) < 2e-3 and rel(spectrum[:, half], truth[:, half]) < 1e-3,
           f"background within {worst(bg):.1e}, fluxes of the {len(half)} sources inside the fitted half rel. error {rel(spectrum[:, half], truth[:, half]):.1e}")
 
+    # ---------------------------------------------------------------- background map (bg_map)
+    # A background that is not flat: a plane per wavelength (what the grid of nodes holds exactly), then the blob the constant missed
+    bg_map  = {'basis': ob._map_axes(ob._map_shape(), H, W), 'pixels': ob._map_pixels(), 'smoothness': ob.background_map['smoothness']}
+    inside  = valid > 0
+    slope   = torch.linspace(-8.0, 12.0, N_λ, device=device).view(-1, 1, 1)
+    plane   = bg_true.view(-1, 1, 1) + slope * (xx / W - 0.5) - 0.5 * slope * (yy / H - 0.5)
+    sources = clean - bg_true.view(-1, 1, 1)
+    solved  = lambda out: out[2].view(-1, 1, 1) + ob._render_map(out[3]) # the map: its level and the structure of its nodes
+
+    for solver_ in ('linear', 'nonlinear'):
+        out = ob.disentangle_flux(srcs, PSFs, sources + plane, solver=solver_, pixel_weights=valid, bg_map=bg_map)
+        off = float((solved(out) - plane)[:, inside].abs().max())
+        level_off = float((out[2] - torch.stack([plane[i][inside].median() for i in range(N_λ)])).abs().max())
+        check(f"background map, {solver_} solver: a tilted background and the fluxes of a synthetic field",
+              off < 5e-3 and rel(out[1], truth) < 1e-3 and level_off < 5e-3 and tuple(out[3].shape) == (N_λ, *ob._map_shape()),
+              f"map within {off:.1e} over the valid field (a tilt of up to {float(slope.abs().max()):.0f} counts), its level within {level_off:.1e}, "
+              f"fluxes rel. error {rel(out[1], truth):.1e}; {out[3].shape[-2]} x {out[3].shape[-1]} nodes")
+
+    # With noise, as the nodes minimize absolute residuals: without it the pixels the map fits exactly take all the weight
+    noisy  = clean + blob + torch.randn(N_λ, H, W, generator=g).to(data)
+    mapped = ob.disentangle_flux(srcs, PSFs, noisy, solver='linear', pixel_weights=valid, bg_map=bg_map)
+    const  = ob.disentangle_flux(srcs, PSFs, noisy, solver='linear', pixel_weights=valid, bg_mask=between)
+    off_map, off_const = [float((background - bg_true.view(-1, 1, 1) - blob)[:, inside].abs().mean())
+                          for background in (solved(mapped), const[2].view(-1, 1, 1).expand(N_λ, H, W))]
+    flux_map, flux_const = [float(((out[1] - truth).abs() / truth).mean()) for out in (mapped, const)]
+    check("background map: follows the light between the sources that a constant cannot, the fluxes are closer to the truth",
+          off_map < 0.5 * off_const and flux_map < 0.5 * flux_const,
+          f"mean |background error| {off_map:.2f} counts against {off_const:.2f} for the robust constant (a blob of 30 counts, noise of 1 count); "
+          f"mean rel. flux error {flux_map:.1e} against {flux_const:.1e}")
+
+    # In the OB: the map is what GetBackground returns, and data = sources + background + residual
+    before = ob.background_method
+    try:
+        field_map = ob.SimulateField(force_cpu=False, background='map')
+        B = ob.GetBackground('sparse')
+        closure = (ob.cube_sparse - field_map - B).cpu() - ob._residual(False)
+        level   = torch.stack([B[i][inside].median() for i in range(N_λ)])
+        level_off = float((level - ob.background_sparse).abs().max())
+        ok_map  = tuple(B.shape) == (N_λ, H, W) and float(closure[:, inside.cpu()].abs().max()) < 1e-4 and level_off < 1e-3
+        ob.SimulateField(force_cpu=False, background='median')
+        check("background map in the OB: GetBackground is the map (a constant again after 'median'), the residual closes on it",
+              ok_map and tuple(ob.GetBackground('sparse').shape) == (N_λ, 1, 1) and ob._map_nodes('sparse') is None,
+              f"map {tuple(B.shape)}, data - sources - background - residual within {float(closure[:, inside.cpu()].abs().max()):.1e}, "
+              f"background_sparse = median of the map within {level_off:.1e}")
+    finally:
+        ob.background_method = before
+
     if cuda:
         _, peak = peak_memory(lambda: ob.disentangle_flux(srcs, PSFs, data, solver='nonlinear', flux_reg=1e-7), device)
         check("disentangling: memory far below the matrix of the field", peak - torch.cuda.memory_allocated(device) / GB < 0.5 * A_GB,
               f"+{peak - torch.cuda.memory_allocated(device) / GB:.3f} GB, the matrix: {A_GB:.3f} GB (float32)")
+    # Noisy slices: the median of the light left between the sources moves towards its mean with the noise. With the residual of
+    # the same field without noise as bg_reference, the constant is the noise-free one
+    noise     = 20.0 * torch.randn(N_λ, H, W, generator=g).to(data)
+    leftover  = (clean + blob - robust[0]) * (valid > 0)
+    alone     = ob.disentangle_flux(srcs, PSFs, clean + blob + noise, solver='linear', pixel_weights=valid, bg_mask=between)
+    tied      = ob.disentangle_flux(srcs, PSFs, clean + blob + noise, solver='linear', pixel_weights=valid, bg_mask=between, bg_reference=leftover)
+    drift     = lambda out: (out[2] - robust[2])
+    check("robust background of noisy slices: drifts up alone, stays at the noise-free one with the residual of the field as reference",
+          float(drift(alone).min()) > 0 and abs(float(drift(tied).mean())) < 0.25 * float(drift(alone).mean()),
+          f"off the noise-free constant by {float(drift(alone).mean()):+.2f} counts alone and by {float(drift(tied).mean()):+.2f} with the reference, "
+          f"on average over the wavelengths (noise of 20 counts; one wavelength: within {float(drift(tied).abs().max()):.2f})")
+
     del PSFs, G, b, linear, nonlinear, reference
 
     # ---------------------------------------------------------------- disentangling of the full spectrum under a memory limit
@@ -458,6 +521,39 @@ def main():
                   f"{errors[0]:.1e}, {errors[1]:.1e}")
         finally:
             ob.memory_limit = None
+
+        # The level of the full spectrum is tied to the sparse wavelengths: over the slices of a sparse bin it averages to the sparse one
+        ob.SimulateField(force_cpu=False, background='median')
+        ob.SimulateField(full_spectrum=True, λ_stride=27, background='median')
+        binned = torch.stack([ob.background_full[int(a):int(b)].mean() for a, b in ob.bins_sparse])
+        gaps   = ob._residual(True)[[int(a) for a, _ in ob.bins_sparse]][:, ob._background_pixels().cpu()] # a slice of every bin
+        noise  = 1.4826 * torch.nanmedian((gaps - torch.nanmedian(gaps, dim=1, keepdim=True).values).abs(), dim=1).values
+        off    = (binned - ob.background_sparse.cpu()).abs() / noise
+        check("background of the full spectrum: averaged over a sparse bin, the level of the sparse wavelength", float(off.max()) < 0.02, # 14 % without the tie
+              f"within {float(off.max()):.2%} of the noise of a slice between the sources ({float(noise.min()):.0f}-{float(noise.max()):.0f} counts); "
+              f"levels {', '.join(f'{v:+.2f}' for v in binned.tolist())} against {', '.join(f'{v:+.2f}' for v in ob.background_sparse.tolist())}")
+
+        # The background map of the full spectrum: the one of the sparse wavelengths interpolated, plus a constant per slice. The
+        # sparse field is solved with the map for it, without replacing what is stored for the sparse wavelengths
+        kept = ob.background_sparse.clone(), ob.sources.spectra_sparse_true.clone()
+        ob.SimulateField(full_spectrum=True, λ_stride=27, background='map')
+        check("background map of the full spectrum: the products of the sparse wavelengths (solved with 'median') are left as they are",
+              ob._map_nodes('sparse') is None and torch.equal(kept[0], ob.background_sparse) and torch.equal(kept[1], ob.sources.spectra_sparse_true))
+        ob.SimulateField(force_cpu=False, background='map')
+        ob.SimulateField(full_spectrum=True, λ_stride=27, background='map')
+        nodes_sparse, λs = ob._map_nodes('sparse'), slice(ob.N_wvl_full // 2, ob.N_wvl_full // 2 + 3)
+        B = ob.GetBackground('full', λs)
+        k = int(np.argmin(np.abs(np.asarray(ob.λ_full, dtype=float).ravel() - float(np.asarray(ob.λ_sparse, dtype=float).ravel()[3])))) # the slice of a sparse wavelength
+        at_sparse = ob.GetBackground('full', [k]) - ob.background_full[k]
+        expected  = ob._render_map(nodes_sparse[3:4]).cpu()
+        valid_cpu = ob.valid_mask.squeeze().bool().cpu()
+        closure   = (ob.cube_full[λs] - ob.simulated_full[λs] - B)[:, valid_cpu] - ob._residual(True)[λs][:, valid_cpu]
+        check("background map of the full spectrum: the sparse map interpolated in wavelength over a constant per slice, the residual closes on it",
+              nodes_sparse is not None and tuple(B.shape) == (3, H, W) and float((at_sparse - expected).abs().max()) < 0.02 * float(expected.abs().max()) + 1e-4
+              and float(torch.nan_to_num(closure).abs().max()) < 1e-3,
+              f"structure at {float(np.asarray(ob.λ_full, dtype=float).ravel()[k]):.0f} nm within {float((at_sparse - expected).abs().max()):.1e} of the sparse one "
+              f"(up to {float(expected.abs().max()):.2f} counts), closure within {float(torch.nan_to_num(closure).abs().max()):.1e}")
+        ob.SimulateField(force_cpu=False, background='median')
 
     # ---------------------------------------------------------------- SetWavelengths
     λ = model.λ_sim

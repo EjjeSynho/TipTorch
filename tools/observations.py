@@ -81,7 +81,7 @@ FAINT_NGS_JITTER_REF = 8.0                    # [mas]
 
 # Rendering of the field plots (MUSEObservation.display): the scale, and per spectral regime the colour settings of DisplaySpectralCube.
 # vmin is the floor of the 'log' / 'linear' scales; noise_sigma the noise floor of 'equalize' (see tools.plotting.equalization_levels).
-# abs_per_slice: |values| summed over λ (the sparse look), or |sum over λ| for the full spectrum, where |noise| summed over 3681 slices
+# abs_per_slice for residuals: |values| summed over λ (the sparse look), or |sum over λ| for the full spectrum, where |noise| summed over 3681 slices
 # would bury anything fainter than the noise of one slice (e.g. a lens galaxy in the residual).
 # The MUSE range is mapped onto the visible one (false colours).
 DISPLAY_DEFAULTS = {
@@ -141,8 +141,13 @@ class MUSEObservation:
     """ Class for simulating and fitting a MUSE NFM observation block (OB). """
     
     # Background settings. Defaults at the class level: an OB created before they existed (a kernel with autoreload) still finds them
-    background_method = 'median'  # how SimulateField solves the constant background per wavelength: 'median' or 'lsq'
+    background_method = 'median'  # how SimulateField solves the background per wavelength: 'median', 'lsq' (constants) or 'map'
     background_mask   = {'min_radius': 2, 'max_radius': 22, 'border_margin': 30} # the pixels between the sources, see _between_sources_mask
+    # The background map (background_method = 'map', see SimulateField): node spacing [px], weight of the curvature penalty, and the
+    # pixels it is measured on (as background_mask; denser, a map needs pixels all over the field)
+    background_map    = {'spacing': 30, 'smoothness': 0.01, 'min_radius': 2, 'max_radius': 10, 'border_margin': 5}
+    _background_nodes = None      # {'sparse' | 'full': nodes of the background map of the regime, None = constant}, see GetBackground
+    _background_solved = None     # {'sparse' | 'full': what the background of the regime was solved with}, see _background_key
     _background_floor = None      # see background_floor
 
     def __init__(
@@ -210,6 +215,7 @@ class MUSEObservation:
         self.background_method = 'median'
         # The pixels between the sources on which the 'median' background is measured (see _between_sources_mask), all in px
         self.background_mask = dict(type(self).background_mask)
+        self.background_map  = dict(type(self).background_map)
         # [N_wvl] level subtracted from the sparse cube for the fit of the PSF model, None = nothing (see background_floor)
         self._background_floor = None
         self.bg_prior = None # [N_wvl] background of the sparse wavelengths set by hand: SimulateField() then solves the fluxes only
@@ -233,6 +239,7 @@ class MUSEObservation:
 
         try:
             self._load_data()
+            self.EstimateBackgroundFloor()
             
         except Exception as e:
             print(f"Error loading data: {e}")
@@ -269,15 +276,14 @@ class MUSEObservation:
     def background_floor(self) -> Optional[torch.Tensor]:
         """
         [N_wvl] level subtracted from the sparse cube where the PSF model is shaped: in the loss of FitPSFModel / FineTuneCalibrator
-        and in the initial (PSF-core) spectra of the sources. None (default): the cube is used as it is. EstimateBackgroundFloor()
-        sets it from the data; it can also be set by hand (one value per sparse wavelength, or one number; None removes it).
+        and in the initial (PSF-core) spectra of the sources. EstimateBackgroundFloor() sets it automatically after loading and
+        repairing the cube. It can also be set by hand (one value per sparse wavelength, or one number). None removes it.
 
         A pedestal of the cube bends the fit: its loss compares the logarithms of the data and of the model and penalizes the model
         above the data, so where the cube sits below zero (an over-subtracted sky) the wings of the model are pushed down, and a
         positive pedestal (a cube without sky subtraction) is fitted as halo. The floor removes the pedestal without a PSF model.
-        It is not the background of the photometry: every pixel of a crowded field holds star light, so the floor lies above the
-        level SimulateField() solves with the fluxes (by 1-2 counts on ω Cen). SimulateField() solves that background from the cube
-        itself, whatever the floor: background_sparse is the whole of it, background_sparse - background_floor what the floor left.
+        GetBackground() uses this first estimate until SimulateField() solves the background with the fluxes from the original
+        cube. The solved level can lie on either side of the floor. The floor stays fixed for subsequent fits of the PSF.
         """
         return self._background_floor
 
@@ -289,6 +295,7 @@ class MUSEObservation:
                 raise ValueError(f"background_floor needs one value or one per sparse wavelength ({self.N_wvl}), got {levels.numel()}.")
             levels = levels.expand(self.N_wvl).clone()
         self._background_floor = levels
+        self._refresh_background()
         # The initial (PSF-core) spectra of the sources follow the floor; once disentangled (SimulateField) they do not depend on it
         if self.sources is not None and self.sources.spectra_sparse_true is None:
             self.sources.spectra_sparse = self.ExtractSpectraFromCore(self.sources.table, self._fit_cube(), None)[0]
@@ -310,8 +317,7 @@ class MUSEObservation:
         the plain minimum of a slice is 0 whatever its level) and the non-finite ones. A quantile, not the minimum, which follows
         isolated low pixels 1-3.5 counts further down.
 
-        Call it before the first FitPSFModel() for a cube with a pedestal: a crowded field with the pipeline sky subtraction
-        (negative) or without any (tens to hundreds of counts). See background_floor for what it is used for.
+        Called automatically after loading the cube. Call again to change the fraction or margin before FitPSFModel().
         """
         if not 0.0 <= fraction < 1.0:
             raise ValueError(f"fraction must be in [0, 1), got {fraction!r}.")
@@ -338,6 +344,107 @@ class MUSEObservation:
         return self.background_floor
 
 
+    # ------------------------------------------------------------------------------------------------------------------------------------
+    # Background map
+    # ------------------------------------------------------------------------------------------------------------------------------------
+    @staticmethod
+    def _map_axes(shape, H: int, W: int, device=None, dtype=torch.float32) -> tuple:
+        """ The bilinear interpolation of a grid of nodes [my, mx] spread evenly over the frame, the first and the last on its edge
+            pixels: gy [my, H], gx [mx, W]. The map is Σ nodes[a, b] · gy[a, y] · gx[b, x]; the weights of an axis add up to 1. """
+        def axis(m, n):
+            if m == 1:
+                return torch.ones(1, n, device=device, dtype=dtype)
+            nodes = torch.linspace(0, n - 1, m, dtype=torch.float64)
+            hats  = 1 - (torch.arange(n, dtype=torch.float64)[None, :] - nodes[:, None]).abs() / (nodes[1] - nodes[0])
+            return hats.clamp(min=0).to(device=device, dtype=dtype)
+        return axis(shape[0], H), axis(shape[1], W)
+
+
+    def _map_shape(self) -> tuple:
+        """ (my, mx) nodes of the background map: one every background_map['spacing'] px at most """
+        spacing = float(self.background_map['spacing'])
+        if not spacing > 0:
+            raise ValueError(f"background_map['spacing'] must be positive, got {spacing!r}.")
+        return tuple(max(int(np.ceil((n - 1) / spacing)), 1) + 1 for n in self.cube_sparse.shape[-2:])
+
+
+    def _render_map(self, nodes: torch.Tensor) -> torch.Tensor:
+        """ [N, H, W] the map of the nodes [N, my, mx], on their device """
+        gy, gx = self._map_axes(nodes.shape[-2:], *self.cube_sparse.shape[-2:], nodes.device, nodes.dtype)
+        return torch.matmul(gy.T, nodes @ gx)
+
+
+    def _interpolate_sparse(self, nodes: torch.Tensor, λ) -> torch.Tensor:
+        """ Images [N_wvl, h, w] at the sparse wavelengths (nodes of a map, a residual of the field) -> [len(λ), h, w] at the
+            wavelengths λ [nm]: linear in between, those of the first / last sparse wavelength beyond them """
+        λ_sparse = torch.as_tensor(np.asarray(self.λ_sparse, dtype=np.float64).ravel())
+        λ = torch.as_tensor(np.asarray(λ, dtype=np.float64).ravel())
+        if len(λ_sparse) == 1:
+            return nodes.expand(len(λ), -1, -1).clone()
+        λ = λ.clamp(λ_sparse[0], λ_sparse[-1])
+        i = torch.searchsorted(λ_sparse, λ, right=True).clamp(1, len(λ_sparse) - 1)
+        t = ((λ - λ_sparse[i - 1]) / (λ_sparse[i] - λ_sparse[i - 1])).to(nodes).view(-1, 1, 1)
+        i = i.to(nodes.device)
+        return nodes[i - 1] * (1 - t) + nodes[i] * t
+
+
+    def _map_nodes(self, regime: str, λ_ids=None) -> Optional[torch.Tensor]:
+        """ [N, my, mx] the nodes of the structure of the background map of a regime (the map minus its level, which is in
+            background_sparse / background_full) at the slices λ_ids (None: all); None when the background is a constant """
+        nodes = (self._background_nodes or {}).get(regime)
+        if nodes is None:
+            return None
+        if regime == 'sparse':
+            return nodes if λ_ids is None else nodes[λ_ids]
+        λ = np.asarray(self.λ_full, dtype=np.float64).ravel() # the structure of the sparse wavelengths, interpolated
+        return self._interpolate_sparse(nodes, λ if λ_ids is None else λ[λ_ids])
+
+
+    def _map_pixels(self) -> torch.Tensor:
+        """ [H, W] bool: the pixels the background map is measured on (background_map). The discs around the sources are dropped
+            when they leave fewer pixels than 3 per node of the map. """
+        settings = self.background_map
+        between  = self._between_sources_mask(settings['min_radius'], settings['max_radius'], settings['border_margin'])
+        my, mx   = self._map_shape()
+        if int(between.sum()) < 3 * my * mx:
+            warnings.warn("Too few pixels are left between the sources for the background map (background_map): it is measured on "
+                          "the whole valid field.")
+            between = self._between_sources_mask(0, 0, 0)
+        return between
+
+
+    def _refresh_background(self) -> None:
+        """ Fill unsolved regimes from the previous stage and discard display scales computed with an older background. """
+        self.__dict__.pop('_display_mappings', None)
+        if not self._disentangled['sparse']:
+            self.background_sparse = (self.cube_sparse.new_zeros(self.N_wvl) if self.background_floor is None
+                                      else self.background_floor.clone())
+        if not self._disentangled['full']:
+            levels = self.background_sparse.detach().cpu().view(-1, 1, 1)
+            self.background_full = self._interpolate_sparse(levels, self.λ_full).flatten()
+            nodes = self._map_nodes('sparse')
+            self._background_nodes = {**(self._background_nodes or {}), 'full': None if nodes is None else nodes.detach().cpu()}
+
+
+    def GetBackground(self, spectral: str = 'sparse', λ_ids=None) -> torch.Tensor:
+        """
+        The best available background for a regime ('sparse' or 'full'), ready to subtract from its original cube. Sparse starts
+        with background_floor and full starts with the sparse estimate interpolated in wavelength. SimulateField() with
+        disentangling replaces the estimate of its regime, keeping the other solved regime intact. Returns [N_λ, 1, 1] for a
+        constant per wavelength (background 'median', 'lsq' or fixed values), [N_λ, H, W] for a map (background 'map'). On the
+        device of background_sparse / background_full, which hold the level of the background per wavelength (for a map: its
+        median over the valid field).
+
+        λ_ids: only these slices of the regime (a slice or a list of indices), e.g. a part of the full cube: the map of the whole
+        full spectrum takes as much memory as the cube.
+        """
+        regime = 'full' if self._is_full(spectral) else 'sparse'
+        level  = (self.background_full if regime == 'full' else self.background_sparse).detach()
+        level  = (level if λ_ids is None else level[λ_ids]).reshape(-1, 1, 1)
+        nodes  = self._map_nodes(regime, λ_ids)
+        return level if nodes is None else level + self._render_map(nodes.to(level))
+
+
     @property
     def is_disentangled(self) -> bool:
         """ True if the spectra of the sparse or full regime were disentangled with the current PSF model and sources. """
@@ -346,6 +453,9 @@ class MUSEObservation:
     @is_disentangled.setter
     def is_disentangled(self, value: bool) -> None:
         self._disentangled = {'sparse': bool(value), 'full': bool(value)}
+        if not value:
+            self._background_nodes = self._background_solved = None
+            self._refresh_background()
 
 
     @property
@@ -438,10 +548,6 @@ class MUSEObservation:
         # Headers of the reduced cube (only the headers are read): the primary one for the observation info, the DATA one for the WCS and units
         self.primary_header, self.cube_header = self._read_cube_headers(self.cube_path)
         self.flux_unit = self.cube_header.get('BUNIT', '10**(-20)*erg/s/cm**2/Angstrom') if self.cube_header is not None else ''
-        
-        # Constant flux background wthin the field
-        self.background_sparse = torch.zeros([self.N_wvl], device=self.device)
-        self.background_full   = torch.zeros([self.N_wvl_full], device='cpu')
         
         # torch.from_numpy shares storage with the numpy array (zero-copy on CPU)
         self.cube_full = torch.from_numpy(self.cube_full).to(device='cpu', dtype=torch.float32)
@@ -1284,13 +1390,20 @@ class MUSEObservation:
         if dropped:
             warnings.warn(f"Sources {dropped} are too close to the edge of the valid field and were removed from the catalog "
                           f"(more than {max_nan_fraction:.0%} of their {self.PSF_size}-pixel box is outside it).")
+
         if verbose:
-            print(f"Extracted {self.N_src} source{'s' if self.N_src != 1 else ''}, IDs {self.sources_table.index.tolist()}.")
+            source_ids = self.sources_table.index.tolist()
+            # Avoid cluttering the output with too many source IDs
+            if len(source_ids) > 5:
+                source_ids = source_ids[:5] + ['...']
+                
+            print(f"Extracted {self.N_src} source{'s' if self.N_src != 1 else ''}, IDs {source_ids}.")
 
         # The mask that mask out overexposed and underexposed pixels. If it fails, the sources are discarded too: otherwise the
         # object is left half-initialised (sources without a mask)
         try:
             self._compute_mask_full()
+            
         except Exception:
             self.sources, self.N_src, self.mask_full = None, 0, None
             raise
@@ -1321,9 +1434,7 @@ class MUSEObservation:
         """ Forgets the simulated fields, the background and the disentangling status: they belong to another model or set of sources. """
         self.simulated_sparse  = None
         self.simulated_full    = None
-        self.background_sparse = torch.zeros([self.N_wvl], device=self.device)
-        self.background_full   = torch.zeros([self.N_wvl_full], device='cpu')
-        self._disentangled     = {'sparse': False, 'full': False}
+        self.is_disentangled = False
 
 
     # ------------------------------------------------------------------------------------------------------------------------------------
@@ -2315,8 +2426,7 @@ class MUSEObservation:
         Fits the PSF model to the sources with a weight > 0 in sources_table, starting from the current parameters (the calibrator
         prediction, or an earlier fit). fit: any of 'PSF' (shape), 'astrometry' (sub-pixel shifts), 'photometry' (per-source fluxes).
         The simulated fields and the disentangled spectra are cleared: run SimulateField() again afterwards.
-        The model is fitted to the sparse cube minus background_floor, when one is set (EstimateBackgroundFloor(), for a cube with a
-        pedestal).
+        The model is fitted to the sparse cube minus the automatic background_floor unless it has been disabled.
 
         loss_weights: {term: weight} replacing the default weights of these terms of the loss (the others keep theirs):
           'MSE'        900     squared residuals: the core and the inner halo;
@@ -2426,12 +2536,80 @@ class MUSEObservation:
 
     
 
+    def _background_arguments(self, method: str) -> dict:
+        """ The arguments of disentangle_flux that solve the background of the sparse wavelengths with a method of SimulateField """
+        if method == 'median':
+            return {'bg_mask': self._background_pixels()}
+        if method == 'map':
+            H, W = self.cube_sparse.shape[-2:]
+            return {'bg_map': {'basis': self._map_axes(self._map_shape(), H, W), 'pixels': self._map_pixels(),
+                               'smoothness': self.background_map['smoothness']}}
+        return {}
+
+
+    def _background_key(self, method):
+        """ What identifies how a background was solved: the method with its settings; 'fixed' for given values """
+        if not isinstance(method, str):
+            return 'fixed'
+        settings = {'median': self.background_mask, 'map': self.background_map}.get(method, {})
+        return (method, *sorted(settings.items()))
+
+
+    def _disentangle_sparse(self, bg_fixed=None, bg_arguments=None, N_src_per_batch=None) -> dict:
+        """
+        Disentangles the sparse field with the current PSF model and stores nothing: 'sources' [N_wvl, H, W] (the field without
+        background), 'spectra_true' / 'spectra' [N_src, N_wvl] (total fluxes / the spectra that render the sources), 'level'
+        [N_wvl] and 'structure' (nodes of a background map, None for a constant) of the background.
+        """
+        with torch.no_grad(): # in batches of sources within the memory limit
+            _, PSFs, flux_normalization = BatchedField(self, N_src_per_batch=N_src_per_batch).render(return_PSFs=True)
+
+        # The PSFs are disentangled normalized to unit flux over an infinite radius, so the fluxes are the total fluxes of the sources
+        unit_flux = self._unit_flux_factor(full=False) # [N_wvl]
+        I_sim, fluxes, level, *structure = self.disentangle_flux(
+            self.sources.select(None),
+            PSFs * unit_flux.view(1, -1, 1, 1),
+            self.cube_sparse,
+            solver='nonlinear',
+            fixed_bg=bg_fixed,
+            flux_reg=1e-7,
+            pixel_weights=self.valid_mask.squeeze().to(self.cube_sparse.dtype), # the frame outside the valid field holds zeros, not data
+            memory_limit=self.memory_limit,
+            **(bg_arguments or {}),
+        )
+        structure  = structure[0] if structure else None
+        background = level.view(-1, 1, 1) if structure is None else level.view(-1, 1, 1) + self._render_map(structure)
+        return {'sources': I_sim - background, 'spectra_true': fluxes.T, 'spectra': fluxes.T * unit_flux / flux_normalization,
+                'level': level, 'structure': structure}
+
+
+    def _sparse_reference(self, method: str) -> tuple:
+        """
+        What the sparse wavelengths give to the background of the full spectrum solved with `method` ('median' or 'map'), on CPU:
+        the residual of the sparse field, data − sources − background, [N_wvl, H, W] (zero outside the valid field), and the nodes
+        of the structure of the map (None for 'median'). From the sparse field as SimulateField() left it when it was solved the
+        same way; otherwise it is disentangled here, and what is stored for the sparse wavelengths is left as it is.
+        """
+        if self._disentangled['sparse'] and (self._background_solved or {}).get('sparse') == self._background_key(method):
+            sources, structure = self.simulated_sparse.to(self.cube_sparse.device), self._map_nodes('sparse')
+            background = self.GetBackground('sparse')
+        else:
+            if self.verbose:
+                print(f"The background of the full spectrum starts from the sparse wavelengths: disentangling them ('{method}').")
+            solved = self._disentangle_sparse(None, self._background_arguments(method))
+            sources, structure = solved['sources'], solved['structure']
+            background = solved['level'].view(-1, 1, 1) + (0.0 if structure is None else self._render_map(structure))
+        residual = (self.cube_sparse - sources - background) * (self.valid_mask.squeeze() > 0)
+        return torch.nan_to_num(residual).detach().cpu(), None if structure is None else structure.detach().cpu()
+
+
     def SimulateField(self, full_spectrum=False, disentangle_spectra=True, N_src_per_batch=None, N_λ_per_batch=None, force_cpu=True, λ_stride=None,
                       background=None) -> torch.Tensor:
         '''
         Simulates all the sources of the field, over the sparse wavelengths or the full spectrum (full_spectrum=True). With
         disentangle_spectra, the source spectra and a constant background per wavelength are solved from the data with the simulated
-        PSFs (see GetSpectra). Returns the field without the background, which is kept in background_sparse / background_full.
+        PSFs (see GetSpectra). Returns the field without the background, which is kept in background_sparse / background_full
+        (GetBackground() returns it ready to subtract from the cube).
 
         background: how the background is solved (None = self.background_method, 'median' by default):
           'median'  the constant for which the median of the residual (data − sources − background) between the sources vanishes, the
@@ -2443,6 +2621,19 @@ class MUSEObservation:
                     uncatalogued sources).
           values    [N_λ] of the regime (or one number): the background is fixed to them and only the fluxes are solved. For the
                     sparse wavelengths, self.bg_prior does the same when background is None.
+          'map'     a smooth map instead of a constant, for a crowded field: the light the model of the sources does not have (the
+                    halos of bright stars beyond 30 px and beyond their PSF stamp, uncatalogued stars) is not flat, and the faint
+                    sources pick up its local excess. The map is the bilinear interpolation of nodes every 30 px, which minimize
+                    the absolute residual between the sources ('median' is the same with one node), see self.background_map and
+                    disentangle_flux. For the full spectrum it is the map of the sparse wavelengths interpolated in wavelength,
+                    plus a constant per slice solved as with 'median'. background_sparse / background_full hold the level of the
+                    map, GetBackground() gives the map itself.
+        For the full spectrum, 'median' and 'map' start from the sparse wavelengths (disentangled here the same way if SimulateField()
+        has not done it; what is stored for them is not touched): the residual of the sparse field, interpolated in wavelength, is
+        taken out of the residual of every slice before the median that gives its constant. A single slice is too noisy for that
+        median: the light the model leaves between the sources is skewed, and with noise its median moves towards its mean. Solved
+        slice by slice, the level came out 0.15-0.55 counts above the one of the binned slices (ω Cen, .303) and the faintest
+        fifth of the stars lost 3-17 % of their flux in the full spectrum relative to the sparse one.
         The two agree in a field with a few sources (J0259: within 0.02 counts, except at 928 nm, where the wide red halo the model
         does not have counts as background for 'median': 0.5 counts, 2 % and 9 % of the fluxes of A and B). In a crowded field the
         fluxes of the faint sources depend on a fraction of a count: on ω Cen (~500 sources per cube) 0.4 counts change the fluxes of
@@ -2461,16 +2652,22 @@ class MUSEObservation:
         self._ensure_model()
 
         # The background of the disentangling: fixed values, or the method that solves it
-        bg_fixed, bg_mask = None, None
+        bg_fixed, bg_arguments, bg_structure, bg_reference, method = None, {}, None, None, None
         if disentangle_spectra:
             if background is None and not full_spectrum and self.bg_prior is not None:
                 background = self.bg_prior
             method = self.background_method if background is None else background
             if isinstance(method, str):
-                if method not in ('median', 'lsq'):
-                    raise ValueError(f"background must be 'median', 'lsq' or the values of the background, got {method!r}.")
-                if method == 'median':
-                    bg_mask = self._background_pixels()
+                if method not in ('median', 'lsq', 'map'):
+                    raise ValueError(f"background must be 'median', 'lsq', 'map' or the values of the background, got {method!r}.")
+                if not full_spectrum:
+                    bg_arguments = self._background_arguments(method)
+                elif method != 'lsq':
+                    # The sparse (binned) wavelengths give the full spectrum what single slices are too noisy for: the pattern of
+                    # the light the model leaves between the sources (see bg_reference in disentangle_flux) and, for 'map', the
+                    # map. Only a constant per slice is solved, on the same pixels
+                    bg_reference, bg_structure = self._sparse_reference(method)
+                    bg_arguments = {'bg_mask': self._map_pixels() if method == 'map' else self._background_pixels()}
             else:
                 N_λ = self.N_wvl_full if full_spectrum else self.N_wvl
                 bg_fixed = torch.as_tensor(method, dtype=torch.float32).flatten()
@@ -2505,10 +2702,13 @@ class MUSEObservation:
                     PSF_scale = unit_flux,
                     λ_stride = λ_stride,
                     fixed_bg = bg_fixed,
-                    bg_mask = bg_mask,
+                    bg_structure = bg_structure,
+                    bg_reference = bg_reference,
+                    **bg_arguments,
                 )
                 simulated = I_sim_full - bg_full.view(-1, 1, 1)
                 self.background_full   = bg_full
+                self._background_nodes = {**(self._background_nodes or {}), 'full': bg_structure}
                 
                 # Compute PSF normalization factors for the full spectral range. Without disentangling, it is done inside simulate_full()
                 PSF_norm_factor_full = self.PSF_model.evaluate_splines(self.PSF_model.inputs_manager['F_norm_λ_ctrl'], self.PSF_model.λ_full_normed)
@@ -2539,38 +2739,27 @@ class MUSEObservation:
             
         # ------------- In this branch, only the fast simulation of the sparse subset is done
         else: #TODO: PSFs must add-up exactly to 1 per λ when getting the true spectrum
-            with torch.no_grad(): # in batches of sources within the memory limit
-                simulated, PSFs, flux_normalization = BatchedField(self, N_src_per_batch=N_src_per_batch).render(return_PSFs=disentangle_spectra)
-            
             if disentangle_spectra:
-                # The PSFs are disentangled normalized to unit flux over an infinite radius, so the fluxes are the total fluxes of the sources
-                unit_flux = self._unit_flux_factor(full=False) # [N_wvl]
-                I_sim, fluxes, bg_solved = self.disentangle_flux(
-                    self.sources.select(None),
-                    PSFs * unit_flux.view(1, -1, 1, 1),
-                    self.cube_sparse,
-                    solver='nonlinear',
-                    fixed_bg=bg_fixed,
-                    bg_mask=bg_mask,
-                    flux_reg=1e-7,
-                    pixel_weights=self.valid_mask.squeeze().to(self.cube_sparse.dtype), # the frame outside the valid field holds zeros, not data
-                    memory_limit=self.memory_limit,
-                )#,
-                    # grad_clip = 0.5,
-                    # field_crop=self.ROI_plot,
-
-                simulated = I_sim - bg_solved.view(self.N_wvl, 1, 1) # Leave the pure PSF contribution in the simulated image
-                self.background_sparse = bg_solved
-                
+                solved = self._disentangle_sparse(bg_fixed, bg_arguments, N_src_per_batch)
+                simulated = solved['sources']
+                # The level of the background, and the nodes of its structure when it is a map (see GetBackground)
+                self.background_sparse = solved['level']
+                self._background_nodes = {**(self._background_nodes or {}), 'sparse': solved['structure']}
                 # spectra_sparse is the spectrum which renders the sources (raw PSF x flux_normalization x spectrum), the true one is the total flux
-                self.sources.spectra_sparse      = fluxes.T * unit_flux / flux_normalization # update the previous spectra estimates with the disentangling results
-                self.sources.spectra_sparse_true = fluxes.T
-                
+                self.sources.spectra_sparse      = solved['spectra'] # update the previous spectra estimates with the disentangling results
+                self.sources.spectra_sparse_true = solved['spectra_true']
+            else:
+                with torch.no_grad(): # in batches of sources within the memory limit
+                    simulated = BatchedField(self, N_src_per_batch=N_src_per_batch).render()[0]
+
             self.simulated_sparse = simulated
             # self.residue_sparse = (self.cube_sparse - I_sim) * self.valid_mask
 
         if disentangle_spectra:
-            self._disentangled['full' if full_spectrum else 'sparse'] = True
+            regime = 'full' if full_spectrum else 'sparse'
+            self._disentangled[regime] = True
+            self._background_solved = {**(self._background_solved or {}), regime: self._background_key(method)}
+            self._refresh_background()
 
         gc.collect()
         torch.cuda.empty_cache()
@@ -2931,7 +3120,8 @@ class MUSEObservation:
         How the field plots are rendered (DisplayField, DisplaySimulation and its zooms): 'scale' ('log', 'linear' or 'equalize') and, per
         spectral regime ('sparse', 'full'), the colour settings (saturation, contrast, wb_shift, mg_shift; vmin: the floor of 'log' /
         'linear'; noise_sigma: 'equalize' spreads the pixels above the sky noise, median + noise_sigma robust sigmas, and leaves the noise
-        black; None equalizes every pixel). The intensity mapping is computed once per regime from the data minus background of the whole valid field and shared
+        black; None equalizes every pixel). Negative intensities are clipped after combining wavelengths for data and model.
+        abs_per_slice controls the residual only. The intensity mapping is recomputed when the background changes and shared
         by every plot of that regime, so the field plot and the data, model and residual panels have the same colours and brightness
         ('log': from the floor vmin to 0.85 of the brightest pixel of the field). 'zoom_pad': the padding [px] of zoom_in, see
         _sources_ROI.
@@ -2953,17 +3143,10 @@ class MUSEObservation:
         self.__dict__.pop('_display_mappings', None)
 
 
-    def _display_background(self, regime: str) -> torch.Tensor:
-        ''' [N_λ] background subtracted from the data in the field plots, on CPU: the one solved by SimulateField in this regime, else
-            the median of the valid field per slice (so the field plot looks the same before and after SimulateField) '''
-        if self._disentangled[regime]:
-            return (self.background_full if regime == 'full' else self.background_sparse).detach().float().cpu()
-        cache = self.__dict__.setdefault('_display_sky', {})
-        if regime not in cache:
-            cube  = torch.as_tensor(self.cube_full if regime == 'full' else self.cube_sparse)[self.ROI_plot].float().cpu()
-            valid = torch.as_tensor(self.valid_mask)[self.ROI_plot].squeeze().bool().cpu()
-            cache[regime] = torch.nanmedian(cube[:, valid], dim=-1).values
-        return cache[regime]
+    def _display_background(self, regime: str, ROI=None) -> torch.Tensor:
+        ''' Current estimate on CPU, cropped to ROI for a spatial map. '''
+        background = self.GetBackground(regime).detach().float().cpu()
+        return background if ROI is None or background.shape[-1] == 1 else background[ROI]
 
 
     def _display_kwargs(self, regime: str, cmap=None) -> dict:
@@ -2981,18 +3164,18 @@ class MUSEObservation:
         cache = self.__dict__.setdefault('_display_mappings', {})
         if key not in cache:
             cube = torch.as_tensor(self.cube_full if regime == 'full' else self.cube_sparse)[self.ROI_plot].float().cpu()
-            reference = (cube - self._display_background(regime).view(-1, 1, 1)).numpy()
-            if abs_per_slice: # as DisplaySpectralCube takes it
-                reference = np.abs(reference)
+            reference = (cube - self._display_background(regime, self.ROI_plot)).numpy()
             del cube
             if cmap is None: # RGB rendering
                 _, low, high = _cube_to_RGB_array(reference, λ, settings['vmin'], None, scale, **colours,
-                                                  noise_sigma=settings.get('noise_sigma', 3.0))
+                                                  noise_sigma=settings.get('noise_sigma', 3.0), absolute=False)
             else:            # colormap of the mean over λ
-                image = np.nan_to_num(np.abs(reference.mean(axis=0)))
+                image = np.nan_to_num(np.maximum(reference.mean(axis=0), 0))
                 positive = image[image > 0]
                 low, high = (equalization_levels(image, settings.get('noise_sigma', 3.0)), None) if scale == 'equalize' else \
-                            (settings['vmin'], float(np.percentile(positive, 97.5)) if len(positive) else None)
+                            (settings['vmin'], float(np.percentile(positive, 97.5)) if len(positive) else 0.0)
+                if high is not None and high <= low:
+                    high = low + 1.0
             cache[key] = (low, high)
         low, high = cache[key]
 
@@ -3019,10 +3202,14 @@ class MUSEObservation:
         return (Ellipsis, slice(y0, y1), slice(x0, x1))
 
 
-    def DisplayField(self, cmap=None, zoom_in=False):
-        """ Displays the white-light image of the field (data minus background) with the sources of the catalog, labelled by name or
-            ID; rendered as the data panel of DisplaySimulation (see display). zoom_in: only the region of the sources (see
-            _sources_ROI), at the brightness of the whole field. """
+    def DisplayField(self, cmap=None, zoom_in=False, show_markers=True, show_ids=None, full_spectrum=None):
+        """ Display the field as in the data panel of DisplaySimulation (see display).
+            By default use the sparse cube until full-spectrum disentangling completes, then the full cube.
+            Set full_spectrum explicitly to select either cube. GetBackground supplies the current estimate.
+            zoom_in crops to the sources at the brightness of the whole field.
+            show_markers draws circles. Labels (name or ID) follow show_markers unless show_ids is set explicitly.
+            Above 100 sources, circles are smaller and only the ten highest peak_value sources are labelled. """
+
         if self.sources_table is None:
             raise ValueError("There are no sources: run DetectSources() or AddSources() first.")
 
@@ -3030,15 +3217,22 @@ class MUSEObservation:
         if len(src_table) == 0:
             warnings.warn("The sources table is empty: the field is displayed without sources.")
 
-        background = self._display_background('sparse').to(self.cube_sparse.device).view(-1, 1, 1)
+        if full_spectrum is None:
+            full_spectrum = self._disentangled['full']
+        regime = 'full' if full_spectrum else 'sparse'
+        cube = self.cube_full if full_spectrum else self.cube_sparse
+        display_kwargs = self._display_kwargs(regime, cmap)
+        background = self.GetBackground(regime).to(cube.device)
+
         DisplaySpectralCube(
-            self.cube_sparse - background,
+            cube - background,
+            absolute     = False,
             sources      = src_table,
             ROI          = self._sources_ROI() if zoom_in else self.ROI_plot,
-            show_markers = True,
-            show_ids     = True,
+            show_markers = show_markers,
+            show_ids     = show_markers if show_ids is None else show_ids,
             figsize      = (8, 8),
-            **self._display_kwargs('sparse', cmap),
+            **display_kwargs,
         )
 
 
@@ -3065,6 +3259,8 @@ class MUSEObservation:
         memory_limit     = None,   # [GB] cap on the memory of the process on the device (see MUSEObservation.memory_limit); None: what is free
         bg_mask          = None,   # [H, W] bool, the pixels between the sources: the background is then the robust one (see below) instead of the least-squares one
         bg_passes        = 6,      # at most this many flux solves for the robust background (non-linear solver)
+        bg_map           = None,   # {'basis': (gy [my, H], gx [mx, W]), 'pixels': [H, W] bool, 'smoothness': float}: the background is a map (see below)
+        bg_reference     = None,   # [N_wvl, H, W] with bg_mask: what the model leaves between the sources apart from the constant (see below)
     ):
         """
         Does spectral disentangling of the sources in the field: per wavelength, solves the fluxes of the sources and a constant
@@ -3077,9 +3273,20 @@ class MUSEObservation:
         - with bg_mask, the robust one: the constant for which the median over the pixels of bg_mask (with a weight > 0) of the residual
           data − Σ_k flux_k · PSF_k − bg vanishes, the fluxes being the least-squares ones for that constant. It is the level of the
           field between the sources once their model is removed, and does not follow the pixels the model leaves bright (the halo
-          of bright stars beyond their PSF stamp, uncatalogued sources);
+          of bright stars beyond their PSF stamp, uncatalogued sources). bg_reference, if given, is subtracted from that residual
+          before its median: the image of what the model leaves there, known from data with less noise (for the slices of the
+          full spectrum: the residual of the binned wavelengths). That light is skewed (a few bright patches), and noise added to
+          a skewed distribution moves its median towards its mean: in a single noisy slice the constant comes out too high, by
+          0.15-0.55 counts on an ω Cen cube. With the pattern removed, what is left is the constant plus noise, whose median is
+          the constant whatever the noise;
         - otherwise the least-squares one, solved with the fluxes: the mean of what the model leaves, pulled up by those pixels. In a
           crowded field it comes out too high and the faintest sources lose their flux.
+        - with bg_map, a map instead of a constant: Σ_ab nodes[a, b] · gy[a, y] · gx[b, x], the bilinear interpolation of a coarse grid
+          of nodes (MUSEObservation._map_axes). The nodes minimize the sum of the absolute residuals over bg_map['pixels'] (the
+          pixels between the sources, with a weight > 0), the fluxes being the least-squares ones for the map: the generalization
+          of the robust constant, whose median is this minimum for one node. bg_map['smoothness'] weighs a penalty on the second
+          differences of the nodes, relative to the data term: it holds the nodes that have few pixels. Returns four values then:
+          bg is the level of the map (its median over the fitted pixels) and the fourth the nodes of its structure, map − level.
 
         Both solvers work on the normal equations of the fit (tools.batched_rendering.normal_equations), which are accumulated over
         bands of the field within the memory limit: the memory is the one of the PSF stamps, whatever the number of sources.
@@ -3092,9 +3299,10 @@ class MUSEObservation:
 
         Returns
         -------
-        I_sim    : torch.Tensor  [N_wvl, H, W]
+        I_sim    : torch.Tensor  [N_wvl, H, W]  the sources and the background
         spectrum : torch.Tensor  [N_wvl, N_src]
         bg       : torch.Tensor  [N_wvl]
+        nodes    : torch.Tensor  [N_wvl, my, mx], with bg_map only
         """
         N_src, N_wvl = PSFs.shape[:2]
         device = preferred_device if preferred_device is not None else PSFs.device
@@ -3143,11 +3351,15 @@ class MUSEObservation:
             M_all, rhs_all, const_all = normal_equations(PSFs, srcs, data_cube, weights, memory_limit)
             loss_norm = M_all[:, -1, -1].sum().clamp_min(torch.finfo(dtype).eps) # total weight of the fitted pixels
 
-        def _system(bg):
-            """ The quadratic form of the fit: of (spectrum, bg), or of the spectrum alone for a fixed bg [N_wvl], subtracted from the data """
+        def _system(bg, image=None):
+            """ The quadratic form of the fit: of (spectrum, bg), or of the spectrum alone for a fixed bg [N_wvl], subtracted from the data.
+                image = (PSFᵀ·W·image [N_wvl, N_src], Σ W·(data − image)² [N_wvl]): a fixed background image instead of bg """
             with torch.no_grad():
                 if bg is None:
                     M, rhs, const = M_all.clone(), rhs_all.clone(), const_all
+                elif image is not None:
+                    rhs, const = rhs_all[:, :-1] - image[0], image[1]
+                    M = M_all[:, :-1, :-1].clone()
                 else:
                     const = const_all - 2 * bg * rhs_all[:, -1] + bg.pow(2) * M_all[:, -1, -1]
                     rhs   = rhs_all[:, :-1] - bg.view(-1, 1) * M_all[:, :-1, -1]
@@ -3181,9 +3393,10 @@ class MUSEObservation:
             y   = y.clamp_min(eps)
             return torch.where(y > 20.0, y, torch.log(torch.expm1(y).clamp_min(eps)))
 
-        def _solve(bg):
-            """ spectrum [N_wvl, N_src] (non-negative) and bg [N_wvl] of the fit: bg solved with the fluxes (None) or fixed """
-            M, rhs, const = _system(bg)
+        def _solve(bg, image=None):
+            """ spectrum [N_wvl, N_src] (non-negative) and bg [N_wvl] of the fit: bg solved with the fluxes (None) or fixed; or a fixed
+                background image (see _system) """
+            M, rhs, const = _system(bg, image)
 
             # ======================== Linear solver ========================
             with torch.no_grad():
@@ -3253,10 +3466,115 @@ class MUSEObservation:
         def _output(I_src, spectrum, bg):
             return _sanitize(I_src + bg.to(dtype).view(N_wvl, 1, 1), "Simulated field"), spectrum.to(dtype), bg.to(dtype)
 
-        if fixed_bg is not None or bg_mask is None:
+        if fixed_bg is not None or (bg_mask is None and bg_map is None):
             spectrum, bg = _solve(fixed_bg)
             with torch.no_grad():
                 return _output(_field(spectrum), spectrum, bg)
+
+        # ======================== Background map ========================
+        # As the robust constant below, with the nodes b [N_wvl, K] of the map in place of the constant: the fluxes are linear in
+        # them, spectrum(b) = f0 − R·b, with R the fluxes that fit the image of every node, and so is the residual on the pixels
+        # between the sources, r0 − Q·b, with Q = (node images) − sources(R). The nodes minimize Σ|r0 − Q·b| (iteratively reweighted
+        # least squares) plus the curvature penalty. The non-linear solver then fits the fluxes for that map under their
+        # constraint, and the nodes are corrected from the residual it leaves until the correction is negligible.
+        if bg_map is not None:
+            f64 = torch.float64
+            with torch.no_grad():
+                gy, gx = (axis.to(device=device, dtype=f64) for axis in bg_map['basis'])
+                (my, mx), smoothness = (gy.shape[0], gx.shape[0]), float(bg_map.get('smoothness', 0.0))
+                K = my * mx
+                between = torch.as_tensor(bg_map['pixels'], device=device).bool().reshape(-1).nonzero().squeeze(-1)
+                if between.numel() == 0:
+                    raise ValueError("bg_map['pixels'] selects no pixel: the background map needs pixels between the sources.")
+                fitted = None if weights is None else weights.reshape(N_wvl, -1)[:, between] > 0
+                if N_wvl * between.numel() * K * PSFs.element_size() > 0.5 * available_memory(device, memory_limit):
+                    raise MemoryError(f"The background map ({my} x {mx} nodes measured on {between.numel()} pixels at {N_wvl} wavelengths) does "
+                                      f"not fit in the memory limit: use a larger spacing of the nodes.")
+
+                # PSFᵀ·W·(node images) [N_wvl, N_src, K], from the stamps (the node images are separable in y and x)
+                AWG = torch.zeros(N_wvl, N_src, K, device=device, dtype=f64)
+                for k, (((v0, v1), (u0, u1)), ((y0, y1), (x0, x1))) in enumerate(zip(srcs.slices_local, srcs.slices_global)):
+                    stamp = PSFs[k, :, v0:v1, u0:u1].to(f64)
+                    if weights is not None:
+                        stamp = stamp * weights[:, y0:y1, x0:x1]
+                    AWG[:, k] = (gy[:, y0:y1] @ stamp @ gx[:, x0:x1].T).reshape(N_wvl, K)
+
+                zero = torch.zeros(N_wvl, device=device, dtype=f64)
+                M0, rhs0, _ = _system(zero)
+                f0 = _least_squares(M0, rhs0)
+                factor, info = torch.linalg.cholesky_ex(M0)
+                R = torch.cholesky_solve(AWG, factor)
+                if (info != 0).any(): # minimum-norm solution
+                    R[info != 0] = torch.linalg.lstsq(M0[info != 0].cpu(), AWG[info != 0].cpu(), driver='gelsd').solution.to(R)
+                R = _sanitize(R, "response of the fluxes to the background map")
+
+                node_images = (gy[:, None, :, None] * gx[None, :, None, :]).reshape(K, -1)[:, between] # [K, N_pixels]
+                Q = torch.empty(N_wvl, between.numel(), K, device=device, dtype=dtype)
+                for k in range(K):
+                    Q[:, :, k] = (node_images[k] - _field(R[:, :, k]).reshape(N_wvl, -1)[:, between]).to(dtype)
+                del node_images
+
+                # Second differences of the grid of nodes along both axes
+                grid = torch.arange(K, device=device).view(my, mx)
+                rows = [torch.stack([a.reshape(-1), b.reshape(-1), c.reshape(-1)], dim=-1)
+                        for a, b, c in ((grid[:-2], grid[1:-1], grid[2:]), (grid[:, :-2], grid[:, 1:-1], grid[:, 2:]))]
+                rows = torch.cat(rows)
+                C = torch.zeros(len(rows), K, device=device, dtype=f64)
+                C.scatter_(1, rows, torch.tensor([1.0, -2.0, 1.0], device=device, dtype=f64).expand(len(rows), 3))
+                penalty = smoothness * (C.T @ C)
+                eye, eps = torch.eye(K, device=device, dtype=f64), torch.finfo(dtype).eps
+
+                def _between(image): # [N_wvl, N_pixels] of the pixels between the sources
+                    return image.reshape(N_wvl, -1)[:, between].to(f64)
+
+                def _nodes_step(residual, nodes):
+                    """ δ [N_wvl, K] that minimizes Σ|residual − Q·δ| over the fitted pixels plus the curvature penalty of nodes + δ,
+                        and the robust scatter of the residual [N_wvl] """
+                    δ, scatter = torch.zeros_like(nodes), torch.zeros(N_wvl, device=device, dtype=f64)
+                    for l in range(N_wvl):
+                        Q_l, r_l = (Q[l], residual[l]) if fitted is None else (Q[l][fitted[l]], residual[l][fitted[l]])
+                        if r_l.numel() == 0:
+                            continue
+                        Q_l = Q_l.to(f64)
+                        scatter[l] = 1.4826 * (r_l - r_l.median()).abs().median() + eps
+                        step = torch.zeros(K, device=device, dtype=f64)
+                        for _ in range(50):
+                            w_l    = 1.0 / (r_l - Q_l @ step).abs().clamp(min=0.02 * scatter[l]) # least absolute residuals
+                            normal = Q_l.T @ (Q_l * w_l.unsqueeze(-1))
+                            level  = normal.diagonal().mean()
+                            new    = torch.linalg.solve(normal + level * (penalty + 1e-9 * eye), Q_l.T @ (w_l * r_l) - level * (penalty @ nodes[l]))
+                            moved, step = (new - step).abs().max(), new
+                            if moved < 1e-4 * scatter[l]:
+                                break
+                        δ[l] = step
+                    return _sanitize(δ, "nodes of the background map"), scatter
+
+                nodes, scatter = _nodes_step(_between(data_cube - _field(f0)), torch.zeros(N_wvl, K, device=device, dtype=f64))
+                tolerance = 1e-3 * scatter + eps
+                w64 = None if weights is None else weights.to(f64)
+
+            N_passes = max(int(bg_passes), 1) if solver != 'linear' else 1
+            for i in range(N_passes):
+                with torch.no_grad():
+                    image = torch.matmul(gy.T, nodes.view(N_wvl, my, mx) @ gx) # [N_wvl, H, W]
+                    left  = (data_cube.to(f64) - image).pow(2)
+                    const = (left if w64 is None else left * w64).sum(dim=(-2, -1))
+                    del left
+                spectrum, _ = _solve(zero, (torch.einsum('lsk,lk->ls', AWG, nodes), const))
+                with torch.no_grad():
+                    I_src = _field(spectrum)
+                    if i == N_passes - 1:
+                        break
+                    δ, _ = _nodes_step(_between(data_cube - I_src - image.to(dtype)), nodes)
+                    if (δ.abs().amax(dim=-1) <= tolerance).all():
+                        break
+                    nodes = nodes + δ
+
+            with torch.no_grad():
+                inside = image.reshape(N_wvl, -1) if w64 is None else torch.where(w64.reshape(N_wvl, -1) > 0, image.reshape(N_wvl, -1), torch.full((), float('nan'), device=device, dtype=f64))
+                level  = torch.nan_to_num(torch.nanmedian(inside, dim=-1).values, nan=0.0) # [N_wvl]
+                structure = (nodes.view(N_wvl, my, mx) - level.view(-1, 1, 1)).to(dtype)
+                return _sanitize(I_src + image.to(dtype), "Simulated field"), spectrum.to(dtype), level.to(dtype), structure
 
         # ======================== Robust background ========================
         # The fluxes are linear in a fixed background: spectrum(bg) = f0 − bg·g, g the fluxes that fit a constant image of 1. On the
@@ -3277,13 +3595,29 @@ class MUSEObservation:
                 values = image.reshape(N_wvl, -1)[:, between].double()
                 return values if fitted is None else torch.where(fitted, values, nan)
 
-            median = lambda values: torch.nanmedian(values, dim=-1).values # [N_wvl]
+            nanmedian = lambda values: torch.nanmedian(values, dim=-1).values # [N_wvl]
+
+            def clipped_mean(values):
+                """ [N_wvl] the mean of the values within 3 σ of it (NaN left out), from their median and robust scatter """
+                centre = nanmedian(values).unsqueeze(-1)
+                spread = 1.4826 * nanmedian((values - centre).abs()).unsqueeze(-1)
+                for _ in range(5):
+                    kept   = torch.where((values - centre).abs() <= 3 * spread, values, nan) # NaN stay NaN
+                    centre = torch.nan_to_num(torch.nanmean(kept, dim=-1, keepdim=True), nan=0.0)
+                    spread = torch.nan_to_num(torch.nanmean((kept - centre).pow(2), dim=-1, keepdim=True).sqrt(), nan=0.0)
+                return centre.squeeze(-1)
+
+            # Without the reference the residual holds the light the model leaves, skewed: its median. With it, what is left is
+            # noise, and the fluxes are linear in the data: its mean (clipped, for the outliers), which the slices of a bin and
+            # their average share. The median of the noise of a single slice lies 0.04-0.07 counts under its mean (ω Cen, .303)
+            median = nanmedian if bg_reference is None else clipped_mean
 
             M0, rhs0, _ = _system(torch.zeros(N_wvl, device=device, dtype=torch.float64))
             f0, g = _least_squares(M0, rhs0), _least_squares(M0, M_all[:, :-1, -1])
-            r0, q = _between(data_cube - _field(f0)), _between(1.0 - _field(g))
-            slope = torch.nan_to_num(median(q), nan=1.0).clamp(min=0.1) # of the median of the residual with the background
-            scale = torch.nan_to_num(median((r0 - median(r0).view(-1, 1)).abs()), nan=0.0) * 1.4826 # robust scatter of the residual
+            reference = 0.0 if bg_reference is None else _tensor(bg_reference, "bg_reference")
+            r0, q = _between(data_cube - _field(f0) - reference), _between(1.0 - _field(g))
+            slope = torch.nan_to_num(nanmedian(q), nan=1.0).clamp(min=0.1) # of the median of the residual with the background
+            scale = torch.nan_to_num(nanmedian((r0 - nanmedian(r0).view(-1, 1)).abs()), nan=0.0) * 1.4826 # robust scatter of the residual
             tolerance = 1e-3 * scale + torch.finfo(dtype).eps
 
             bg = torch.zeros(N_wvl, device=device, dtype=torch.float64)
@@ -3294,12 +3628,17 @@ class MUSEObservation:
                     break
             del r0, q
 
+        # The constant above is the one of fluxes free to be negative. The non-linear solver keeps them positive in the fit, so its
+        # constant is brought back by passes of flux solves. The linear solver only clips its fluxes afterwards and keeps the constant
+        # of the free fit, which is what the slices of a bin share with their average: re-centred on the clipped fluxes of noisy
+        # slices (half of the faint sources at zero) it comes out lower than the one of the binned slices (by 0.18 counts at 485 nm,
+        # ω Cen .303)
         N_passes = max(int(bg_passes), 1) if solver != 'linear' else 1
         for i in range(N_passes):
             spectrum, _ = _solve(bg)
             with torch.no_grad():
                 I_src = _field(spectrum)
-                left  = torch.nan_to_num(median(_between(data_cube - I_src)), nan=0.0) - bg
+                left  = torch.nan_to_num(median(_between(data_cube - I_src - reference)), nan=0.0) - bg
                 if i == N_passes - 1 or (left.abs() <= tolerance).all():
                     break
                 bg = bg + left / slope
@@ -3372,6 +3711,12 @@ class MUSEObservation:
         # Pulled out separately (rather than left inside **disentangle_kwargs) so a chromatic
         # map can be sliced consistently with data_batch on every iteration below.
         fixed_bg = disentangle_kwargs.pop('fixed_bg', None) # [N_wvl_full] or None, sliced per λ-batch as well
+        # [N_wvl, my, mx] or None: nodes of the structure of a background map at the sparse wavelengths. Interpolated to the slices of
+        # every λ-batch and subtracted from its data: the background solved here is the constant on top of it
+        bg_structure = disentangle_kwargs.pop('bg_structure', None)
+        # [N_wvl, H, W] or None: the residual of the field at the sparse wavelengths, interpolated to the slices of every λ-batch as
+        # the bg_reference of disentangle_flux
+        bg_reference = disentangle_kwargs.pop('bg_reference', None)
         if fixed_bg is not None:
             fixed_bg = torch.as_tensor(fixed_bg, dtype=dtype).flatten().expand(N_wvl_full)
         pixel_weights = disentangle_kwargs.pop('pixel_weights', None)
@@ -3404,6 +3749,12 @@ class MUSEObservation:
             if PSF_scale is not None:
                 PSFs_batch = PSFs_batch * PSF_scale[λ0:λ1].to(PSFs_batch).view(1, -1, 1, 1)
             data_batch = self.cube_full[λ0:λ1].to(self.device, non_blocking=True)
+            if bg_structure is not None:
+                nodes_batch = self._interpolate_sparse(bg_structure, np.asarray(self.λ_full, dtype=np.float64).ravel()[λ0:λ1])
+                data_batch  = data_batch - self._render_map(nodes_batch.to(data_batch))
+            reference_batch = None
+            if bg_reference is not None:
+                reference_batch = self._interpolate_sparse(bg_reference, np.asarray(self.λ_full, dtype=np.float64).ravel()[λ0:λ1]).to(data_batch)
 
             # Chromatic weights are sliced to match this λ-batch; a shared [H, W] map (or None)
             # is reused unchanged across all batches.
@@ -3423,6 +3774,7 @@ class MUSEObservation:
                 verbose       = verbose,
                 pixel_weights = weights_batch,
                 fixed_bg      = None if fixed_bg is None else fixed_bg[λ0:λ1],
+                bg_reference  = reference_batch,
                 **disentangle_kwargs
             )
 
@@ -3434,7 +3786,7 @@ class MUSEObservation:
             # here. They force a CUDA synchronization and walk the entire Python object graph;
             # with ~37 outer batches this dominated the wall-time of full-spectrum simulation.
             # The intermediate tensors go out of scope naturally at the next iteration.
-            del PSFs_batch, data_batch, weights_batch, I_sim_batch, spec_batch, bg_batch
+            del PSFs_batch, data_batch, weights_batch, reference_batch, I_sim_batch, spec_batch, bg_batch
 
         gc.collect()
         if torch.cuda.is_available():
@@ -3669,13 +4021,13 @@ class MUSEObservation:
         display_kwargs = self._display_kwargs(regime, cmap) # the mapping of the whole valid field, also for a zoom
 
         # Cropped before anything else: the full cube takes several GB
-        bg_    = self._display_background(regime).to(data_.device).view(-1, 1, 1)
-        data_c = data_[ROI_] - bg_
+        bg_    = self._display_background(regime).to(data_.device) # [N_λ, 1, 1], or [N_λ, H, W] for a background map
+        data_c = data_[ROI_] - (bg_ if bg_.shape[-1] == 1 else bg_[ROI_])
         diff_c = (data_c - model_[ROI_].to(data_.device)) * mask_[ROI_].to(data_.device)
 
         fig, axes = plt.subplots(1, 3, figsize=(18, 6))
-        for ax, arr, title in zip(axes, [data_c, model_[ROI_], diff_c], ['Data − background', 'Model', 'abs(Residual)']):
-            DisplaySpectralCube(arr, title=title, show=False, ax=ax, **display_kwargs)
+        for ax, arr, title, absolute in zip(axes, [data_c, model_[ROI_], diff_c], ['Data − background', 'Model', 'abs(Residual)'], [False, False, True]):
+            DisplaySpectralCube(arr, title=title, absolute=absolute, show=False, ax=ax, **display_kwargs)
 
         plt.tight_layout()
         plt.show()
@@ -3755,6 +4107,7 @@ class MUSEObservation:
             'suppress_LO_flag':   self.suppress_LO_flag,
             'background_method':  self.background_method,
             'background_mask':    dict(self.background_mask),
+            'background_map':     dict(self.background_map),
             'background_floor':   None if self._background_floor is None else self._background_floor.detach().cpu(),
             # Only when edited: untouched settings follow the defaults of the TipTorch version that loads the state
             'display': deepcopy(display) if display is not None and display != self.__dict__.get('_display_base') else None,
@@ -3786,7 +4139,9 @@ class MUSEObservation:
             print("This state was saved with the least-squares background: ob.background_method is set to 'lsq' to reproduce it "
                   "(a new OB uses 'median', see SimulateField).")
         self.background_mask    = dict(settings.get('background_mask', self.background_mask))
-        self.background_floor   = settings.get('background_floor') # before the sources are extracted: their initial spectra follow it
+        self.background_map     = dict(settings.get('background_map', self.background_map))
+        if 'background_floor' in settings: # older states without this setting keep the automatic estimate
+            self.background_floor = settings['background_floor']
         self.model_config['sensor_science']['FieldOfView'] = self.PSF_size
         if settings.get('display') is not None:
             self._display, self._display_base = deepcopy(settings['display']), deepcopy(DISPLAY_DEFAULTS)
@@ -3948,6 +4303,7 @@ class MUSEObservation:
             self._λ_stride_spectra = spectra['λ_stride']
             self.background_sparse = self._tree_to(spectra['background_sparse'], device)
             self.background_full   = self._tree_to(spectra['background_full'], 'cpu')
+            self._refresh_background()
             return self
 
         # The spectra, the backgrounds and the fields: disentangled again from the cubes where the saving session had them
@@ -4061,7 +4417,7 @@ class MUSEObservation:
 
         # These states have no background: the spectra are kept, marked as to be disentangled again (SimulateField solves both)
         was_disentangled = state.get('disentangled', {'sparse': state.get('is_disentangled', False), 'full': state.get('is_disentangled', False)})
-        self._disentangled = {'sparse': False, 'full': False}
+        self.is_disentangled = False
         if any(was_disentangled.values()):
             warnings.warn("This state was saved before the backgrounds were stored: its spectra are restored, but run SimulateField() again "
                           "to disentangle them with the background" + (" (and as total fluxes: they were the fluxes inside the PSF stamp)"
@@ -4178,7 +4534,9 @@ class MUSEObservation:
         data     = self.cube_full if full else self.cube_sparse.cpu()
         residual = data - model
         del model
-        residual -= (self.background_full if full else self.background_sparse).detach().cpu().view(-1, 1, 1)
+        for λ0 in range(0, len(residual), 256): # in parts: a background map of the full spectrum is as large as the cube
+            λs = slice(λ0, min(λ0 + 256, len(residual)))
+            residual[λs] -= self.GetBackground('full' if full else 'sparse', λs).cpu()
         residual[:, ~self.valid_mask.squeeze().bool().cpu()] = float('nan')
         if full:
             bad = self._bad_voxel_indices()
@@ -4213,6 +4571,8 @@ class MUSEObservation:
           spectrum, [N_λ, N_pix, N_pix] in the flux unit of the cube (GetPSFs(normalize='flux')).
         - <prefix>_residual.fits: RESIDUAL [N_λ, H, W], the data minus the sources and the background (NaN outside the valid field and at
           the bad voxels of the cube), and BACKGROUND [N_λ], the background per slice: data = sum of the SRC_<ID> + BACKGROUND + RESIDUAL.
+          With a background map (SimulateField(background='map')) BACKGROUND is its level and BKGNODES [N_λ, my, mx] the nodes of its
+          structure, to add to it (see the header of the extension and GetBackground()).
         - <prefix>_model.fits (model=True): the simulated field without background, MODEL [N_λ, H, W] (the sum of the SRC_<ID>), and
           BACKGROUND.
 
@@ -4299,7 +4659,14 @@ class MUSEObservation:
             written.update({kind: path for kind, (path, _, _) in stamps.items()})
 
         if residual or model:
-            background = (self.background_full if full else self.background_sparse).detach().cpu().numpy().astype(np.float32)
+            background = [fits.ImageHDU((self.background_full if full else self.background_sparse).detach().cpu().numpy().astype(np.float32), name='BACKGROUND')]
+            map_nodes = self._map_nodes('full' if full else 'sparse')
+            if map_nodes is not None: # a background map: its level per slice in BACKGROUND, the nodes of its structure here
+                nodes_header = fits.Header()
+                nodes_header['COMMENT'] = 'Background map: background(l, y, x) = BACKGROUND(l) + sum_ab BKGNODES(l, a, b) gy(a, y) gx(b, x)'
+                nodes_header['COMMENT'] = 'gy, gx: linear interpolation between nodes spread evenly over the frame along y and x,'
+                nodes_header['COMMENT'] = 'the first and the last node on its edge pixels'
+                background.append(fits.ImageHDU(map_nodes.detach().cpu().numpy().astype(np.float32), nodes_header, name='BKGNODES'))
             field_header = self._stamp_header((0, 0), full)
             for key in ('STAMPX0', 'STAMPY0', 'LTV1', 'LTV2', 'PSFNORM'):
                 del field_header[key]
@@ -4311,7 +4678,7 @@ class MUSEObservation:
             header['COMMENT'] = 'NaN: outside the valid field and at the bad voxels of the cube'
             path = folder / f'{prefix}_residual.fits'
             hdul = fits.HDUList([fits.PrimaryHDU(header=primary), self._image_hdu(self._residual(full).numpy(), header, 'RESIDUAL', compression('noise')),
-                                 fits.ImageHDU(background, name='BACKGROUND'), *wave()])
+                                 *background, *wave()])
             hdul.writeto(path, overwrite=overwrite)
             del hdul
             written['residual'] = path
@@ -4319,7 +4686,7 @@ class MUSEObservation:
         if model:
             path = folder / f'{prefix}_model.fits'
             hdul = fits.HDUList([fits.PrimaryHDU(header=primary), self._image_hdu(self._simulated(full).detach().cpu().numpy(), field_header, 'MODEL', compression('flux')),
-                                 fits.ImageHDU(background, name='BACKGROUND'), *wave()])
+                                 *background, *wave()])
             hdul.writeto(path, overwrite=overwrite)
             del hdul
             written['model'] = path

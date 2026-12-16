@@ -29,6 +29,10 @@ default_device = torch.device("cuda:0")
 mode = 'predicted'
 # The loss weights of a full fit of a crowded field (the 'fitted' mode), the others keep their defaults
 CROWDED_LOSS_WEIGHTS = {'positive': 0.2, 'log': 5e5}
+# The background solved with the fluxes: 'median', one robust constant per wavelength; 'map', a smooth map (nodes every 30 px,
+# ob.background_map) for the light the model of the sources does not have. On the test cubes the map halves the scatter of the
+# fluxes of the faintest fifth of the stars against HST
+background = 'map'
 # Full-spectrum PSFs: 1 simulates every slice of the cube, N one slice in N (9: ~7x faster, PSFs within 1e-5)
 λ_stride = 1
 
@@ -56,10 +60,9 @@ ob = MUSEObservation(
     cache_path,
     PSF_size = 111,
     # model_type='Moffat', #'psfao', #'TipTorch',
-    # model_type='psfao', #'TipTorch',
     model_type='TipTorch',
     device=default_device,
-    λ_stride=λ_stride,
+    λ_stride=27,
 )
 
 #%%
@@ -101,6 +104,7 @@ sources['weight'] = 1.0 # all the sources take part in the fit
 
 # The OB needs integer source IDs: catalog labels such as 'R0012465' (d33feab3, fb6f4016) become the names of the sources
 sources['HST ID'] = sources.index
+
 if not pd.api.types.is_integer_dtype(sources.index):
     sources['name'] = sources.index.astype(str)
     sources.index   = pd.RangeIndex(len(sources), name='ID')
@@ -111,11 +115,9 @@ if not pd.api.types.is_integer_dtype(sources.index):
 ob.sources_table = sources
 
 #%%
-# Background, stage 1 (before any PSF model): the level that leaves just a few pixels of every sparse slice below zero. It is subtracted
-# from the cube wherever the PSF model is shaped (the initial spectra of the sources and the loss of FitPSFModel), so that the fit
-# sees neither the negative pedestal of an over-subtracted sky nor the positive one of a cube without sky subtraction
-bg_floor = ob.EstimateBackgroundFloor(fraction=1e-3, margin=30)
-# bg_floor = ob.background_floor = [-8, -7, -5, -4.5, -4, -3.5, -5] # or set by hand, one value per sparse wavelength
+# Stage 1. Loading the cube estimates the sparse floor for the initial spectra, PSF fit and first display.
+# ob.EstimateBackgroundFloor(fraction=1e-3, margin=30) # repeat with different settings if needed
+# ob.background_floor = [-8, -7, -5, -4.5, -4, -3.5, -5] # or set by hand, one value per sparse wavelength
 
 ob.DisplayField()
 
@@ -143,21 +145,26 @@ else:
 
 #%%
 # Background, stage 2: the fluxes of the sources and the background are solved from the cube itself (not from the cube minus the
-# floor: the result does not depend on the floor). background='median' (the default of the OB): the constant that leaves a zero
-# median residual between the sources, i.e. what the model of the sources does not explain there. background_sparse is the whole
-# background and the last row of the table what stage 1 left. In a crowded field every pixel holds star light, so the level depends
-# on the halos of the PSF model and lies on either side of the floor: below it if they explain light in the darkest pixels too
-field_disentangled = ob.SimulateField(full_spectrum=False, disentangle_spectra=True, force_cpu=False, background='median')
+# floor: the result does not depend on the floor). 'median': the constant that leaves a zero median residual between the sources,
+# i.e. what the model of the sources does not explain there. 'map': the same with a grid of nodes in place of the constant, see
+# SimulateField. background_sparse is the level of the background (for a map: its median over the field) and the last row of the
+# table what stage 1 left. In a crowded field every pixel holds star light, so the level depends on the halos of the PSF model and
+# lies on either side of the floor: below it if they explain light in the darkest pixels too
+field_disentangled = ob.SimulateField(full_spectrum=False, disentangle_spectra=True, force_cpu=False, background=background)
 
 bg_floor = ob.background_floor
 bg_table = pd.DataFrame(
     {'floor': bg_floor.cpu().numpy(), 'background': ob.background_sparse.cpu().numpy(), 'background - floor': (ob.background_sparse - bg_floor).cpu().numpy()},
     index=pd.Index(np.round(np.asarray(ob.λ_sparse).ravel()).astype(int), name='λ, [nm]')
 )
+bg_cube = ob.GetBackground('sparse') # [N_λ, 1, 1] for a constant, [N_λ, H, W] for a map
+if bg_cube.shape[-1] > 1: # the range of the map over the valid field
+    in_field = bg_cube[:, ob.valid_mask.squeeze() > 0]
+    bg_table['map, 2 %'], bg_table['map, 98 %'] = (torch.quantile(in_field, q, dim=-1).cpu().numpy() for q in (0.02, 0.98))
 print(bg_table.T.round(2).to_string())
 
 # The model field carries no background: remove it from the data too, so that the profiles and the error metrics below compare like with like
-data_img = ob.cube_sparse - ob.background_sparse.view(ob.N_wvl, 1, 1)
+data_img = ob.cube_sparse - bg_cube
 
 #%%
 # Check of the background against HST: the flux of a source must be proportional to its HST flux, whatever its brightness, and a
@@ -193,6 +200,7 @@ plt.savefig(data_folder / f"plots/profile_{prefix}_{ob.model_type}_{cube_path.st
 #%%
 ob.PlotStrehlRatio()
 
+#%%
 
 #%%
 from tiptorch.tools.utils import  FitMoffat2D_astropy
@@ -394,19 +402,19 @@ plt.show()
 
 
 #%%
-# The full spectrum: the PSFs of every slice of the cube (or one in λ_stride), the spectra of the sources and the background per
+# Stage 3. The full spectrum: the PSFs of every slice of the cube (or one in λ_stride), the spectra of the sources and the background per
 # slice, solved as for the sparse wavelengths
 import time
 
 if torch.cuda.is_available(): torch.cuda.synchronize()
 t_start = time.perf_counter()
 
-simulated_full = ob.SimulateField(full_spectrum=True, N_λ_per_batch=100, background='median')
+simulated_full = ob.SimulateField(full_spectrum=True, N_λ_per_batch=100, background=background)
 
 if torch.cuda.is_available(): torch.cuda.synchronize()  # wait for async GPU kernels before stopping the clock
 print(f"SimulateField (full spectrum) runtime: {time.perf_counter() - t_start:.3f} s")
 
-# The background of the full spectrum averaged over the bins of the sparse wavelengths: it must agree with the sparse one
+# The level of the background of the full spectrum averaged over the bins of the sparse wavelengths, to compare with the sparse one
 bg_table['background (full, bin average)'] = [ob.background_full[start:end].mean().item() for start, end in ob.bins_sparse]
 print(bg_table.T.round(2).to_string())
 

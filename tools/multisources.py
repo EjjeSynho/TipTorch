@@ -16,6 +16,7 @@ from copy import deepcopy
 
 import matplotlib.patches as mpatches
 import matplotlib.colors as mcolors
+import matplotlib.patheffects as path_effects
 
 from tools.plotting import plot_radial_PSF_profiles, _cube_to_RGB_array, equalization_levels, equalize
 
@@ -401,6 +402,7 @@ def DisplaySpectralCube(
     levels     = None,
     noise_sigma = 3.0,
     abs_per_slice = None,
+    absolute = True,
     marker_shape = 'circle',
     marker_color = 'gold',
     marker_size = None,
@@ -424,7 +426,8 @@ def DisplaySpectralCube(
         Any Matplotlib colormap name (e.g. ``'gray'``, ``'inferno'``,
         ``'viridis'``) → sum λ and display with that colormap. Default ``'gray'``.
     show_markers : bool - draw a circle (or rectangle) per source. Default True.
-    show_ids : bool     - annotate each marker with the source name, or its ID. Default False.
+    show_ids : bool     - show source names or IDs, independently of show_markers. Default False.
+        For more than 100 sources in circle mode, only the ten brightest peaks are labelled and automatic radii shrink to 40%.
     show_weights : bool - fill markers with alpha ∝ source weight. Default False.
     ROI : tuple of slices or None
         Region of interest, e.g. ``np.s_[..., y0:y1, x0:x1]``.
@@ -439,7 +442,9 @@ def DisplaySpectralCube(
     levels : the equalization levels for scale='equalize' (returned by a previous call, e.g. on the data, to show the model and the
         residual on the same mapping); None computes them from this cube, equalizing the pixels above its noise floor of noise_sigma
         robust sigmas (None: all pixels; see tools.plotting.equalization_levels).
-    abs_per_slice : bool or None
+    absolute : bool
+        False clips negative intensities to zero after combining wavelengths. True displays magnitudes (default).
+    abs_per_slice : bool or None, for absolute=True
         True shows the sum over λ of |values|, False |sum over λ| (a source fainter than the noise of one slice, e.g. in a full-spectrum
         residual, stays visible: the noise averages down instead of piling up as |noise|). None: True, except for scale='equalize'.
     saturation, contrast, wb_shift, mg_shift : float  - RGB colour adjustments
@@ -470,18 +475,38 @@ def DisplaySpectralCube(
             return
         xs   = src_df_['x_peak'].to_numpy() - x_offset
         ys   = src_df_['y_peak'].to_numpy() - y_offset
-        peak = np.clip(src_df_['peak_value'].to_numpy().astype(float), 1e-10, None)
-        wts  = src_df_['weight'].to_numpy().astype(float) if 'weight' in src_df_.columns else np.ones(len(xs))
+        peak = src_df_['peak_value'].to_numpy(dtype=float)
+        crowded = marker_shape == 'circle' and len(xs) > 100
 
         if marker_size is not None:
             radii = np.full(len(xs), float(marker_size))
         else:
-            log_p = np.log10(peak)
+            log_p = np.log10(np.clip(np.nan_to_num(peak), 1e-10, None))
             span  = log_p.max() - log_p.min()
             radii = min_marker_size + (log_p - log_p.min()) / (span + 1e-10) * (max_marker_size - min_marker_size)
+            if crowded:
+                radii *= 0.4
 
+        if show_ids:
+            label_rows = np.argsort(-peak, kind='stable')[:10] if crowded else range(len(xs))
+            x_mid, y_mid = np.mean(ax_.get_xlim()), np.mean(ax_.get_ylim())
+            outline = [path_effects.withStroke(linewidth=1.5, foreground='black')] if crowded else []
+            for i in label_rows:
+                x, y, r = xs[i], ys[i], radii[i]
+                # Point crowded-field labels inward so stars near the edge keep their names on the image.
+                dx = -1 if crowded and x > x_mid else 1
+                dy = -1 if crowded and y > y_mid else 1
+                ax_.text(x + dx * r * 0.8, y + dy * r * 0.8, _source_label(src_df_, i),
+                         color=marker_color, fontsize=8 if crowded else 6, zorder=11,
+                         ha='left' if dx > 0 else 'right', va='bottom' if dy > 0 else 'top',
+                         path_effects=outline)
+
+        if not show_markers:
+            return
+
+        wts        = src_df_['weight'].to_numpy(dtype=float) if 'weight' in src_df_.columns else np.ones(len(xs))
         base       = np.array(mcolors.to_rgba(marker_color))
-        edge_color = (*base[:3], 0.9)
+        edge_color = (*base[:3], 0.4 if marker_shape == 'circle' else 0.9)
 
         for i, (x, y, r) in enumerate(zip(xs, ys, radii)):
             fill_alpha = float(np.clip(wts[i], 0, 1)) * 0.75 if show_weights else 0.0
@@ -495,9 +520,6 @@ def DisplaySpectralCube(
                 if fill_alpha > 0:
                     ax_.add_patch(mpatches.Rectangle((x - r, y - r), side, side, facecolor=(*base[:3], fill_alpha), edgecolor='none', zorder=8))
                 ax_.add_patch(mpatches.Rectangle((x - r, y - r), side, side, fill=False, edgecolor=edge_color, linewidth=0.8, zorder=9))
-            
-            if show_ids:
-                ax_.text(x + r * 0.8, y + r * 0.8, _source_label(src_df_, i), color=marker_color, fontsize=6, va='bottom', ha='left', zorder=11)
 
     def _source_label(src_df_, i):
         """ The name of the i-th source if it has one, else its stable 'ID' column, else its row index. """
@@ -522,7 +544,7 @@ def DisplaySpectralCube(
     # channels or of the mean), so that the noise averages down over the slices instead of piling up as |noise|
     if abs_per_slice is None:
         abs_per_slice = scale != 'equalize'
-    if abs_per_slice:
+    if absolute and abs_per_slice:
         arr = np.abs(arr)
     if ROI is not None:
         arr = arr[ROI]
@@ -552,13 +574,15 @@ def DisplaySpectralCube(
             mg_shift,
             levels = levels,
             noise_sigma = noise_sigma,
+            absolute = absolute,
         )
         ax.imshow(display_img, origin='lower')
     
     # ============ If colormap rendering: collapse λ and display =============
     else:
         # cmap mode: collapse λ and display with chosen colormap
-        img_2d = np.abs(arr.mean(axis=0) if arr.ndim == 3 else arr)
+        img_2d = arr.mean(axis=0) if arr.ndim == 3 else arr
+        img_2d = np.abs(img_2d) if absolute else np.maximum(img_2d, 0)
         img_2d = np.nan_to_num(img_2d)
 
         if norm is None and scale == 'equalize':
@@ -574,7 +598,7 @@ def DisplaySpectralCube(
             v_hi = float(vmax if vmax is not None else (np.percentile(pos, 97.5) if len(pos) else v_lo * 2))
             
             if scale == 'log':
-                norm = LogNorm(vmin=v_lo, vmax=v_hi)
+                norm = LogNorm(vmin=v_lo, vmax=v_hi, clip=not absolute)
             else:
                 from matplotlib.colors import Normalize
                 norm = Normalize(vmin=v_lo, vmax=v_hi)
@@ -586,7 +610,7 @@ def DisplaySpectralCube(
         ax.set_title(title)
 
     # ── Source markers ─────────────────────────────────────────────────────────
-    if show_markers:
+    if show_markers or show_ids:
         src_df = _get_sources_table(sources)
         if src_df is not None and len(src_df):
             x_off, y_off = _roi_offsets(ROI)

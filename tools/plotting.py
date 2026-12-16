@@ -277,9 +277,11 @@ def _cube_to_RGB_array(
     mg_shift   = 0.0,
     levels     = None,
     noise_sigma = 3.0,
+    absolute = True,
 ):
     """
     Convert a (N_λ, H, W) spectral cube to a normalised (H, W, 3) RGB array.
+    With absolute=False, clip negative RGB channels to zero after summing over wavelengths.
 
     scale: 'log', 'linear' (between min_val and max_val) or 'equalize': the brightness (mean of the channels) is histogram-equalized and
     the colour of each pixel kept. levels: the equalization levels to apply (equalization_levels() of a reference image, e.g. the data
@@ -313,7 +315,9 @@ def _cube_to_RGB_array(
     device      = torch.device("cuda") if use_cuda else image_t.device
     image_work  = image_t.to(device=device, dtype=torch.float32, copy=False)
     RGB_weights = torch.as_tensor(RGB_weights_np, device=device, dtype=torch.float32)
-    image_RGB   = torch.einsum("cn,nhw->chw", RGB_weights, image_work).abs().permute(1,2,0).detach().cpu().numpy() / len(wavelengths)
+    channels = torch.einsum("cn,nhw->chw", RGB_weights, image_work)
+    channels = channels.abs() if absolute else channels.clamp_min(0)
+    image_RGB = channels.permute(1,2,0).detach().cpu().numpy() / len(wavelengths)
     
     if use_cuda:
         torch.cuda.empty_cache()
@@ -339,8 +343,11 @@ def _cube_to_RGB_array(
             value = np.clip(0.5 + (value - 0.5) * contrast, 0.0, 1.0)
         return np.clip(value[..., None] * chroma, 0.0, 1.0), levels, None
 
-    if max_val is None:  max_val = image_RGB.mean(axis=-1).max() * 0.85
     if min_val is None:  min_val = 1.0
+    if max_val is None:
+        max_val = image_RGB.mean(axis=-1).max() * 0.85
+        if max_val <= min_val:
+            max_val = min_val + 1.0
 
     if scale == 'log':
         lo, hi       = np.log10(min_val), np.log10(max_val)

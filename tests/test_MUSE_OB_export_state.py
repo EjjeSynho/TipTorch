@@ -125,8 +125,10 @@ def check_export(ob, written, elapsed, tmp):
             step = hdu.header['QSTEP']; steps.add(step)
             x0, y0 = cube.origin
             Δ = np.abs(hdu.data - cube.data)
-            # Half a step, plus the float32 rounding of the restored value
-            err_src = max(err_src, float((Δ - FLOAT32_ROUNDING * np.abs(cube.data)).max()) / (step / 2))
+            # SUBTRACTIVE_DITHER_2 uses a tile offset near 2**31 * step. Even a near-zero voxel can lose one
+            # float64 spacing at that offset during reconstruction, in addition to rounding the result to float32.
+            offset_rounding = np.spacing(2.0**31 * step)
+            err_src = max(err_src, (float((Δ - FLOAT32_ROUNDING * np.abs(cube.data)).max()) - offset_rounding) / (step / 2))
             s = sigma[:, y0:y0 + n, x0:x0 + n]
             err_src_sigma = max(err_src_sigma, float(np.max(Δ[s > 0] / s[s > 0])))
             err_psf = max(err_psf, float(np.abs(psf_hdul[f'PSF_{ID}'].data - psfs[ID].data).max() / psfs[ID].data.max()))
@@ -239,7 +241,7 @@ def main():
             'calibrator':   ob._calibrator_path,
         }
 
-        floor = ob.EstimateBackgroundFloor().cpu().clone() # a setting of the fit: saved with the state
+        floor = ob.background_floor.cpu().clone() # the original automatic floor survives both solves
         state_path = ob.SaveState(note='test')
         check('SaveState: next to the cache by default', state_path == cache_path.with_name('J0957_state.pth') and state_path.is_file(),
               f'{state_path.name}, {state_path.stat().st_size / 1e3:.0f} kB')
@@ -334,6 +336,8 @@ def main():
         check('LoadState(recompute=False): the PSF model without the spectra', ob.PSF_model is not None and not any(ob._disentangled.values())
               and ob.simulated_sparse is None and ob.simulated_full is None and ob.sources.spectra_full_true is None
               and 'SimulateField(), SimulateField(full_spectrum=True)' in out.getvalue())
+        check('LoadState(recompute=False) returns to the saved floor until the next solve',
+              torch.equal(ob.GetBackground().flatten().cpu(), floor))
         ob.cleanup()
 
     finish()
