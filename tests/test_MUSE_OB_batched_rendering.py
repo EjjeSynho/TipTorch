@@ -42,6 +42,7 @@ from tests.omega_cen_prediction import load_observation
 import tools.batched_rendering as batching
 from tools.batched_rendering import BatchedField, GB, normal_equations
 from tools.multisources import add_ROIs
+from tools.observations import _weighted_gram
 
 CUBE  = 'DATACUBEFINALexpcombine_20200224T050448_7388e773.fits'
 N_SRC = 64
@@ -443,6 +444,12 @@ def main():
           f"background within {worst(bg):.1e}, fluxes of the {len(half)} sources inside the fitted half rel. error {rel(spectrum[:, half], truth[:, half]):.1e}")
 
     # ---------------------------------------------------------------- background map (bg_map)
+    for pixels in (31, 512, 541):
+        design = torch.randn(pixels, 17, dtype=torch.float64, device=device)
+        weights = torch.linspace(0, 1, pixels, dtype=torch.float64, device=device)
+        dense = design.T @ (design * weights[:, None])
+        check(f"weighted background matrix with {pixels} pixels", rel(_weighted_gram(design, weights), dense) < 1e-12)
+
     # A background that is not flat: a plane per wavelength (what the grid of nodes holds exactly), then the blob the constant missed
     bg_map  = {'basis': ob._map_axes(ob._map_shape(), H, W), 'pixels': ob._map_pixels(), 'smoothness': ob.background_map['smoothness']}
     inside  = valid > 0
@@ -475,13 +482,17 @@ def main():
     # In the OB: the map is what GetBackground returns, and data = sources + background + residual
     before = ob.background_method
     try:
-        field_map = ob.SimulateField(force_cpu=False, background='map')
+        ob.background_method = 'accurate'
+        field_map = ob.SimulateField(force_cpu=False)
+        check("accurate uses the map cache key", ob._background_solved['sparse'] == ob._background_key('map'))
         B = ob.GetBackground('sparse')
         closure = (ob.cube_sparse - field_map - B).cpu() - ob._residual(False)
         level   = torch.stack([B[i][inside].median() for i in range(N_λ)])
         level_off = float((level - ob.background_sparse).abs().max())
         ok_map  = tuple(B.shape) == (N_λ, H, W) and float(closure[:, inside.cpu()].abs().max()) < 1e-4 and level_off < 1e-3
-        ob.SimulateField(force_cpu=False, background='median')
+        ob.SimulateField(force_cpu=False, background='simple')
+        check("simple overrides accurate for this call", ob.background_method == 'accurate'
+              and ob._background_solved['sparse'] == ob._background_key('median'))
         check("background map in the OB: GetBackground is the map (a constant again after 'median'), the residual closes on it",
               ok_map and tuple(ob.GetBackground('sparse').shape) == (N_λ, 1, 1) and ob._map_nodes('sparse') is None,
               f"map {tuple(B.shape)}, data - sources - background - residual within {float(closure[:, inside.cpu()].abs().max()):.1e}, "
@@ -524,7 +535,7 @@ def main():
 
         # The level of the full spectrum is tied to the sparse wavelengths: over the slices of a sparse bin it averages to the sparse one
         ob.SimulateField(force_cpu=False, background='median')
-        ob.SimulateField(full_spectrum=True, λ_stride=27, background='median')
+        ob.SimulateField(full_spectrum=True, λ_stride=27, background='simple')
         binned = torch.stack([ob.background_full[int(a):int(b)].mean() for a, b in ob.bins_sparse])
         gaps   = ob._residual(True)[[int(a) for a, _ in ob.bins_sparse]][:, ob._background_pixels().cpu()] # a slice of every bin
         noise  = 1.4826 * torch.nanmedian((gaps - torch.nanmedian(gaps, dim=1, keepdim=True).values).abs(), dim=1).values
@@ -536,7 +547,7 @@ def main():
         # The background map of the full spectrum: the one of the sparse wavelengths interpolated, plus a constant per slice. The
         # sparse field is solved with the map for it, without replacing what is stored for the sparse wavelengths
         kept = ob.background_sparse.clone(), ob.sources.spectra_sparse_true.clone()
-        ob.SimulateField(full_spectrum=True, λ_stride=27, background='map')
+        ob.SimulateField(full_spectrum=True, λ_stride=27, background='accurate')
         check("background map of the full spectrum: the products of the sparse wavelengths (solved with 'median') are left as they are",
               ob._map_nodes('sparse') is None and torch.equal(kept[0], ob.background_sparse) and torch.equal(kept[1], ob.sources.spectra_sparse_true))
         ob.SimulateField(force_cpu=False, background='map')

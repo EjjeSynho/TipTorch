@@ -45,7 +45,9 @@ ob = MUSEObservation(
     PSF_size=111,
     λ_stride=27,  # Simulate one PSF in 27 and interpolate. Set to 1 for every slice.
 )
-ob.background_method = 'map'  # Smooth map for a crowded field, or 'median' for a constant per wavelength.
+# Use 'accurate' for a spatial map or 'simple' for one sky level per wavelength.
+ob.background_method = 'simple'
+# ob.background_method = 'accurate'
 ob
 
 
@@ -87,7 +89,7 @@ ob.FitPSFModel(
     verbose=True,
 )
 field_sparse = ob.SimulateField(force_cpu=False)
-ob.DisplaySimulation(plot_profiles=False)
+ob.DisplaySimulation(plot_profiles=True)
 
 
 # %% 5. Render the full spectrum with the fitted PSF
@@ -107,29 +109,15 @@ ob.DisplaySimulation(full_spectrum=True, plot_profiles=True)
 
 # %% Spectra and optional state for the next session
 spectra_sparse = ob.GetSpectra(spectral='sparse')
-spectra_full = ob.GetSpectra(spectral='full')
+spectra_full   = ob.GetSpectra(spectral='full')
 spectra_full.head()
 
 # ob.SaveState()
 # ob.LoadState()  # Restore in a new session after loading the same cube.
 
-# %% Diagnostics · observing conditions
-from tiptorch.tools.utils import rad2arc
+#%%
 
-telemetry = ob.reduced_telemetry
-obs_id = ob.primary_header.get('OBID1', ob.primary_header.get('HIERARCH ESO OBS ID'))
-exposure = ob.primary_header['EXPTIME'] / 60
-r0 = np.array([telemetry[key].item() for key in ('r0Tot', 'R0')])
-seeing_500 = (rad2arc * 0.976 * 500e-9 / r0[np.isfinite(r0)]).mean()
-seeing = (seeing_500 + telemetry['Seeing (header)'].item()) / 2
-magnitudes = np.array([telemetry[key].item() for key in ('NGS mag (header)', 'NGS mag (from ph.)', 'NGS mag (from 2x2)')])
 
-print(f'{reduced_cube}   OB {obs_id}   {exposure:.1f} min')
-for key in ('RA (science)', 'DEC (science)', 'Airmass'):
-    print(f'{key:<16} {telemetry[key].item():.4f}')
-print(f"Tau0 (header)    {telemetry['Tau0 (header)'].item() * 1e3:.1f} ms")
-print(f'Seeing           {seeing:.2f} arcsec')
-print(f'NGS mag          {magnitudes[np.isfinite(magnitudes)].mean():.2f}')
 
 
 # %% Diagnostics · background at all three stages
@@ -146,6 +134,7 @@ if bg_cube.shape[-1] > 1:
     in_field = bg_cube[:, ob.valid_mask.squeeze() > 0]
     for percentile in (2, 98):
         bg_table[f'map, {percentile} %'] = torch.quantile(in_field, percentile / 100, dim=-1).cpu().numpy()
+        
 print(bg_table.T.round(2).to_string())
 
 
