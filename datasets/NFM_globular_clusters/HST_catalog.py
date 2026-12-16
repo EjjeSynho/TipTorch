@@ -2,10 +2,10 @@
 HST source catalogs of the MUSE NFM globular-cluster fields (ω Cen, NGC 0104, NGC 6441): the field selection, one consistent brightness
 for every star, and the source table of MUSEObservation.
 
-The catalogs (metadata/HST_srcs_<cube>.csv, written by the scripts HST_NFM_*.py or rebuilt from their caches by rebuild_HST_catalogs.py)
-hold, per star: the offsets 'x, [asec]', 'y, [asec]' from the field centre (HST aligned to MUSE), the flux density of every HST filter in
-MUSE units (NaN where the filter has no measurement), 'flux (total, normalized)' (the sum over the measured filters, used by the
-alignment), and two columns written by add_brightness():
+The catalogs (metadata/HST_srcs_<cube>.csv, written by HST_pipeline.build_catalog, see build_HST_catalogs.py) hold, per star: the
+offsets 'x, [asec]', 'y, [asec]' from the field centre (HST aligned to MUSE), the flux density of every HST filter in MUSE units (NaN
+where the filter has no measurement), 'flux (total, normalized)' (the sum over the measured filters, used by the alignment), and two
+columns written by add_brightness():
 - 'flux (MUSE band)': the mean flux density in F606W and F814W, which bracket the NFM range; a filter without a measurement is predicted
   from the star's other filters, so the brightness of a star does not depend on how many filters measured it. NaN without photometry.
 - 'N filters': the number of filters that measured the star.
@@ -36,8 +36,8 @@ HACKS_COLUMNS = ['HACKS_ID', 'HACKS_RA_REF', 'HACKS_DEC_REF', 'PMRAC', 'EPMRAC',
 
 def resolve_shared_matches(astro: pd.DataFrame) -> tuple[pd.DataFrame, np.ndarray]:
     """
-    Repairs the HACKS proper-motion step of HST_NFM_NGC_*.py (apply_hacks_proper_motion), which gives every HUGS star the propagated
-    position of its nearest HACKS star within 0.1": the HUGS stars around one HACKS star all land on it (~200-300 shared matches per
+    Completes the proper-motion step (HST_pipeline.propagate_proper_motions), which gives every HUGS star the propagated position
+    of its nearest HACKS star within the match radius: the HUGS stars around one HACKS star all land on it (~200-300 shared matches per
     field, the others 40-100 mas away). Only the nearest HUGS star keeps the match; the others, like the stars without a match, are put
     at their HUGS position moved by the median shift of the matched stars (the frame of the propagated positions, 5-8 mas).
     Updates RA and DEC (and clears the HACKS columns of the lost matches); returns the table and a mask of the rows whose position moved.
@@ -185,7 +185,7 @@ def load_sources(csv_path, field_center, valid_mask=None, outside: str = 'drop',
         raise ValueError(f"outside must be 'drop' or 'simulate', got {outside!r}.")
     table = pd.read_csv(csv_path).set_index('ID')
     if 'flux (MUSE band)' not in table:
-        raise KeyError(f"{Path(csv_path).name} has no 'flux (MUSE band)': rebuild it with datasets/NFM_globular_clusters/rebuild_HST_catalogs.py.")
+        raise KeyError(f"{Path(csv_path).name} has no 'flux (MUSE band)': rebuild it with datasets/NFM_globular_clusters/build_HST_catalogs.py.")
     table = table[np.isfinite(table['x, [asec]']) & np.isfinite(table['y, [asec]'])]
 
     x0, y0  = np.asarray(field_center, dtype=float).ravel()
