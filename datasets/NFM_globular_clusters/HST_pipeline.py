@@ -120,11 +120,14 @@ def propagate_proper_motions(astro: pd.DataFrame, cluster: dict, epoch: float) -
 
     astro = astro.copy()
     astro[HACKS_COLUMNS] = np.nan
-    names = {'HACKS_ID': 'ID', 'HACKS_RA_REF': 'RA', 'HACKS_DEC_REF': 'DEC', 'PMRAC': 'PMRAC', 'EPMRAC': 'EPMRAC', 'PMDECC': 'PMDECC',
-             'EPMDECC': 'EPMDECC', 'PMA': 'PMRAC', 'EPMA': 'EPMRAC', 'PMD': 'PMDECC', 'EPMD': 'EPMDECC', 'PM_CHI2RX': 'CHI2RX',
-             'PM_CHI2RY': 'CHI2RY', 'PM_NF': 'NF', 'PM_NU': 'NU', 'PM_BASELINE': 'TIME', 'PM_CORRFLAG': 'CORRFLAG'}
+    names = {
+        'HACKS_ID': 'ID', 'HACKS_RA_REF': 'RA', 'HACKS_DEC_REF': 'DEC', 'PMRAC': 'PMRAC', 'EPMRAC': 'EPMRAC', 'PMDECC': 'PMDECC',
+        'EPMDECC': 'EPMDECC', 'PMA': 'PMRAC', 'EPMA': 'EPMRAC', 'PMD': 'PMDECC', 'EPMD': 'EPMDECC', 'PM_CHI2RX': 'CHI2RX',
+        'PM_CHI2RY': 'CHI2RY', 'PM_NF': 'NF', 'PM_NU': 'NU', 'PM_BASELINE': 'TIME', 'PM_CORRFLAG': 'CORRFLAG'
+    }
     for column, source in names.items():
         astro.iloc[matched, astro.columns.get_loc(column)] = match[source].to_numpy()
+        
     astro.iloc[matched, astro.columns.get_loc('PM_MATCH_SEP_MAS')] = separation.arcsec[matched] * 1e3
 
     dt = epoch - settings['reference_epoch']

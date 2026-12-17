@@ -997,6 +997,7 @@ def PlotSourcesProfiles(data, model, sources, radius, select_ids=None, show=True
     )
     if show:
         plt.show()
+    return fig
 
 
 def select_sources(src_dict: dict, selected_ids: Union[list, int]) -> dict:

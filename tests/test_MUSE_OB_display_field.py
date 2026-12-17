@@ -1,7 +1,13 @@
 """Check staged backgrounds and DisplayField overlays. CPU only, no observation files needed."""
+from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
+from matplotlib.backends.backend_pdf import PdfPages
 import numpy as np
 import pandas as pd
 import torch
@@ -71,6 +77,27 @@ def check_background():
           ob.GetBackground().shape == (2, 1, 1) and torch.all(ob.GetBackground('full') == 1))
 
 
+def check_pdf():
+    ob = SyntheticObservation(device='cpu')
+    ob.sources_table = pd.DataFrame({'x_peak': [48], 'y_peak': [48]})
+    ob._ensure_model = lambda: None
+    ob.sources = SimpleNamespace(table=ob.sources_table.reset_index())
+    ob.simulated_sparse = (ob.cube_sparse - ob.GetBackground()).clamp_min(0)
+    with PdfPages(BytesIO()) as pdf:
+        ob.DisplayField(pdf=pdf)
+        check('Field exports one page', pdf.get_pagecount() == 1)
+        ob.DisplaySimulation(pdf=pdf)
+        check('Comparison and radial profiles export two additional pages', pdf.get_pagecount() == 3)
+    with TemporaryDirectory() as tmp:
+        folder = Path(tmp) / 'plots'
+        ob.DisplayField(filename=str(folder / 'field.pdf'))
+        ob.DisplaySimulation(filename=folder / 'simulation.pdf')
+        check('Filename exports the field and both simulation pages',
+              (folder / 'field.pdf').read_bytes().count(b'/Type /Page ') == 1 and
+              (folder / 'simulation.pdf').read_bytes().count(b'/Type /Page ') == 2)
+    plt.close('all')
+
+
 def render(n, **kwargs):
     ob = SyntheticObservation(device='cpu')
     i = np.arange(n)
@@ -86,6 +113,7 @@ def render(n, **kwargs):
 
 if __name__ == '__main__':
     check_background()
+    check_pdf()
     circles, labels = render(100)
     check('100 sources retain all circles and labels', len(circles) == len(labels) == 100)
     full_radius = max(c.radius for c in circles)

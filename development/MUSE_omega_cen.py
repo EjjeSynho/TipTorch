@@ -10,13 +10,28 @@ import pandas as pd
 import torch
 
 from tiptorch.MUSE import MUSEObservation
+
 from tiptorch._config import project_settings
 from datasets.MUSE_STD_dataset.STD_dataset_utils import MatchRawWithCubes
 from datasets.NFM_globular_clusters.HST_catalog import load_sources
+from tools.multisources import PlotSourcesProfiles, extract_ROIs
 
 if 'get_ipython' in globals():
     get_ipython().run_line_magic('reload_ext', 'autoreload')
     get_ipython().run_line_magic('autoreload', '2')
+
+
+def matched_stamps(data, model, sources, crop_size=7):
+    """Keep the same catalog rows when edge cuts drop different stars in each cube."""
+    data_rois, _, _, data_ids = extract_ROIs(data, sources, box_size=crop_size)
+    model_rois, _, _, model_ids = extract_ROIs(model, sources, box_size=crop_size)
+    positions, data_rows, model_rows = np.intersect1d(data_ids, model_ids, return_indices=True)
+    return positions, torch.stack(data_rois)[data_rows], torch.stack(model_rois)[model_rows]
+
+
+def peak_error(data, model):
+    peak = np.nanmax(data, axis=(-2, -1))
+    return 100 * np.abs(peak - np.nanmax(model, axis=(-2, -1))) / (peak + 1e-10)
 
 
 # %% 1. Load the observation
@@ -25,6 +40,7 @@ raw_folder = data_folder / 'raw_data'
 cube_folder = data_folder / 'reduced_cubes'
 metadata_folder = data_folder / 'metadata'
 plots_folder = data_folder / 'plots'
+plots_folder.mkdir(parents=True, exist_ok=True)
 
 reduced_cube = 'DATACUBEFINALexpcombine_20200224T050448_7388e773.fits'
 # reduced_cube = 'ADP.2019-05-30T08-10-58.821.fits'
@@ -42,13 +58,14 @@ cache_path = data_folder / 'cached_cubes' / f'{cube_path.stem}.pickle'
 
 ob = MUSEObservation(
     raw_path, cube_path, cache_path,
-    device=torch.device('cuda:0'),
+    device=torch.device('cuda:1'),
     PSF_size=111,
     λ_stride=27,  # Simulate one PSF in 27 and interpolate. Set to 1 for every slice.
+    # memory_limit=40,  # [GB] cap on the GPU memory of the fits and simulations: same results, in smaller batches. None uses what is free.
 )
 # Use 'accurate' for a spatial map or 'simple' for one sky level per wavelength.
-ob.background_method = 'simple'
-# ob.background_method = 'accurate'
+# ob.background_method = 'simple'
+ob.background_method = 'accurate'
 ob
 
 
@@ -64,15 +81,36 @@ ob.sources_table = sources
 # Loading estimates the floor automatically. To experiment, change it before prediction.
 # ob.EstimateBackgroundFloor(fraction=1e-3, margin=30)
 # ob.background_floor = [-8, -7, -5, -4.5, -4, -3.5, -5]
-ob.DisplayField()
+ob.DisplayField(filename=plots_folder / f'{cube_path.stem}_field.pdf')
 ob.sources_table
 
 
 # %% 3. Predict the PSF and solve the sparse spectra and background
 ob.FitPSFModel(fit=['astrometry'], verbose=True)
 
-ob.SimulateField()
-ob.DisplaySimulation(plot_profiles=True)
+field_predicted = ob.SimulateField()
+ob.DisplaySimulation(filename=plots_folder / f'{cube_path.stem}_predicted_sparse.pdf')
+
+
+# Use the prediction's background before the PSF fit replaces it.
+pred_positions, observed, predicted = matched_stamps(
+    (ob.cube_sparse - ob.GetBackground('sparse')).cpu(), field_predicted, ob.sources.table,
+)
+peak_values = ob.sources.table.iloc[pred_positions]['peak_value'].to_numpy(dtype=float)
+pred_errors = peak_error(observed.nanmean(dim=1).numpy(), predicted.nanmean(dim=1).numpy())
+
+
+# %% Diagnostics · white-light prediction error versus source brightness
+valid = np.isfinite(peak_values) & (peak_values > 0) & np.isfinite(pred_errors) & (pred_errors >= 0)
+fig, ax = plt.subplots(figsize=(7, 4.5), layout='constrained')
+ax.scatter(peak_values[valid], pred_errors[valid], s=18, alpha=0.55, linewidths=0)
+ax.set(xscale='log', xlabel='Source peak value [a.u.]',
+       ylabel='Absolute peak prediction error [%]', title='White-light PSF prediction')
+ax.set_ylim(bottom=0)
+ax.grid(alpha=0.25)
+fig.savefig(plots_folder / f'{cube_path.stem}_predicted_peak_error.pdf')
+plt.show()
+
 
 # %% 4. Fit the prediction and render the fitted sparse field
 # Overlapping stellar halos benefit from a weaker penalty on excess model light and a stronger log term.
@@ -84,8 +122,7 @@ ob.FitPSFModel(
     verbose=True,
 )
 field_sparse = ob.SimulateField(force_cpu=False)
-ob.DisplaySimulation(plot_profiles=True)
-
+ob.DisplaySimulation(filename=plots_folder / f'{cube_path.stem}_fitted_sparse.pdf')
 
 # %% 5. Render the full spectrum with the fitted PSF
 if ob.device.type == 'cuda':
@@ -100,7 +137,7 @@ if ob.device.type == 'cuda':
     
 print(f'Full-spectrum simulation took {time.perf_counter() - start:.3f} s')
 
-ob.DisplaySimulation(full_spectrum=True, plot_profiles=True)
+ob.DisplaySimulation(full_spectrum=True, filename=plots_folder / f'{cube_path.stem}_fitted_full.pdf')
 
 # %% Spectra and optional state for the next session
 spectra_sparse = ob.GetSpectra(spectral='sparse')
@@ -109,11 +146,6 @@ spectra_full.head()
 
 # ob.SaveState()
 # ob.LoadState()  # Restore in a new session after loading the same cube.
-
-#%%
-
-
-
 
 # %% Diagnostics · background at all three stages
 # Compare the full solution with the sparse solution over the same wavelength bins.
@@ -156,15 +188,12 @@ print(pd.DataFrame.from_dict(rows, orient='index', columns=columns).round(2).to_
 
 
 # %% Diagnostics · sparse radial profiles and Strehl ratio
-from tools.multisources import PlotSourcesProfiles, extract_ROIs
-
-plots_folder.mkdir(parents=True, exist_ok=True)
 data_sparse = ob.cube_sparse - bg_cube
 PlotSourcesProfiles(
     data_sparse, field_sparse, ob.sources.table, radius=16, show=False,
     title='Fitted profiles (spectrally binned)', y_max=350, y_min=0.25,
 )
-plt.savefig(plots_folder / f'profile_fitted_{ob.model_type}_{cube_path.stem}.pdf', dpi=300)
+plt.savefig(plots_folder / f'{cube_path.stem}_profile_fitted_{ob.model_type}.pdf', dpi=300)
 plt.show()
 
 ob.PlotStrehlRatio()
@@ -173,21 +202,15 @@ ob.PlotStrehlRatio()
 # %% Diagnostics · 7 × 7 PSF stamps, stacked over sources and averaged over wavelength
 from tiptorch.tools.utils import FitMoffat2D_astropy
 
-crop_size = 7
-data_rois, _, _, data_ids = extract_ROIs(data_sparse, ob.sources.table, box_size=crop_size)
-model_rois, _, _, model_ids = extract_ROIs(field_sparse, ob.sources.table, box_size=crop_size)
-# Edge cuts can drop sources. Keep the same rows for the data, model and flux weights.
-positions, data_rows, model_rows = np.intersect1d(data_ids, model_ids, return_indices=True)
+positions, data_stamps, model_stamps = matched_stamps(data_sparse, field_sparse, ob.sources.table)
 flux = ob.sources.table.iloc[positions]['peak_value'].to_numpy(dtype=float)
-data_stamps = torch.stack(data_rois)[data_rows]
-model_stamps = torch.stack(model_rois)[model_rows]
 data_stack = data_stamps.nanmean(dim=0).cpu().numpy()
 model_stack = model_stamps.nanmean(dim=0).cpu().numpy()
 data_white = data_stamps.nanmean(dim=1).cpu().numpy()
 model_white = model_stamps.nanmean(dim=1).cpu().numpy()
 
 
-def fwhm_error(data, model):
+def FWHM_error(data, model):
     """Absolute relative difference of the two Moffat widths in percent."""
     try:
         dx, dy, _, _ = FitMoffat2D_astropy(data)
@@ -198,12 +221,7 @@ def fwhm_error(data, model):
     return 100 * abs(width - np.hypot(mx, my)) / width if width > 0 else np.nan
 
 
-def peak_error(data, model):
-    peak = np.nanmax(data, axis=(-2, -1))
-    return 100 * np.abs(peak - np.nanmax(model, axis=(-2, -1))) / (peak + 1e-10)
-
-
-fwhm_by_wavelength = np.array([fwhm_error(d, m) for d, m in zip(data_stack, model_stack)])
+fwhm_by_wavelength = np.array([FWHM_error(d, m) for d, m in zip(data_stack, model_stack)])
 peak_by_wavelength = peak_error(data_stack, model_stack)
 print(f'Mean FWHM difference across wavelengths   {np.nanmean(fwhm_by_wavelength):.2f}%')
 print(f'Mean peak difference across wavelengths   {np.nanmean(peak_by_wavelength):.2f}%')
@@ -229,7 +247,7 @@ def error_summary(errors, flux):
     )
 
 
-fwhm_by_source = np.array([fwhm_error(d, m) for d, m in zip(data_white, model_white)])
+fwhm_by_source = np.array([FWHM_error(d, m) for d, m in zip(data_white, model_white)])
 peak_by_source = peak_error(data_white, model_white)
 fwhm_stats = error_summary(fwhm_by_source, flux)
 peak_stats = error_summary(peak_by_source, flux)

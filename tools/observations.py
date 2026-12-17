@@ -5,6 +5,7 @@ import hashlib
 import sys
 import time
 import warnings
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -19,6 +20,7 @@ import torch
 import torch.nn.functional as F
 from astropy.io import fits
 from astropy.wcs import FITSFixedWarning, WCS
+from matplotlib.backends.backend_pdf import PdfPages
 from matplotlib.colors import LogNorm
 from matplotlib.lines import Line2D
 from tqdm import tqdm
@@ -3562,11 +3564,32 @@ class MUSEObservation:
         return (Ellipsis, slice(y0, y1), slice(x0, x1))
 
 
-    def DisplayField(self, cmap=None, zoom_in=False, show_markers=True, show_ids=None, full_spectrum=None):
+    @staticmethod
+    def _save_display(filename, pdf, figure, profiles=None):
+        if filename is not None and pdf is not None:
+            raise ValueError("Specify either filename or pdf, not both.")
+        path = Path(filename) if filename is not None else None
+        if path is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.suffix.lower() != '.pdf':
+                figure.savefig(path, dpi=300)
+                if profiles is not None:
+                    profiles.savefig(path.with_stem(path.stem + '_profiles'), dpi=300, bbox_inches='tight')
+                return
+        with PdfPages(path) if path is not None else nullcontext(pdf) as pages:
+            if pages is not None:
+                pages.savefig(figure, dpi=300)
+                if profiles is not None:
+                    pages.savefig(profiles, dpi=300, bbox_inches='tight')
+
+
+    def DisplayField(self, cmap=None, zoom_in=False, show_markers=True, show_ids=None, full_spectrum=None,
+                     *, filename: str | Path | None = None, pdf: Optional[PdfPages] = None):
         """ Display the field as in the data panel of DisplaySimulation (see display).
             By default use the sparse cube until full-spectrum disentangling completes, then the full cube.
             Set full_spectrum explicitly to select either cube. GetBackground supplies the current estimate.
             zoom_in crops to the sources at the brightness of the whole field.
+            Pass a filename to save the figure or an open PdfPages to append it before displaying.
             show_markers draws circles. Labels (name or ID) follow show_markers unless show_ids is set explicitly.
             Above 100 sources, circles are smaller and only the ten highest peak_value sources are labelled. """
 
@@ -3584,8 +3607,9 @@ class MUSEObservation:
         display_kwargs = self._display_kwargs(regime, cmap)
         background = self.GetBackground(regime).to(cube.device)
 
-        DisplaySpectralCube(
+        ax, _, _ = DisplaySpectralCube(
             cube - background,
+            show         = False,
             absolute     = False,
             sources      = src_table,
             ROI          = self._sources_ROI() if zoom_in else self.ROI_plot,
@@ -3594,6 +3618,8 @@ class MUSEObservation:
             figsize      = (8, 8),
             **display_kwargs,
         )
+        self._save_display(filename, pdf, ax.figure)
+        plt.show()
 
 
     def PlotSourceSpectra(self, src_ids=None, title='Sources spectra', show_sparse=False, plot_residual=False, smooth_kernel=None, figsize=(10, 6),
@@ -3687,11 +3713,14 @@ class MUSEObservation:
         plt.show()
 
 
-    def DisplaySimulation(self, plot_profiles=True, full_spectrum=False, cmap=None, focus_on_src=None, zoom_in=False) -> None:
+    def DisplaySimulation(self, plot_profiles=True, full_spectrum=False, cmap=None, focus_on_src=None, zoom_in=False,
+                          *, filename: str | Path | None = None, pdf: Optional[PdfPages] = None) -> None:
         """
         Compare background-subtracted data, model and absolute residual on a shared intensity scale.
         Simulate the field first if necessary. focus_on_src selects a single stamp by ID or name
         and takes precedence over zoom_in. Optional radial profiles use the entire field.
+        Pass a PDF filename or an open PdfPages to save the comparison and profiles as separate pages.
+        For other image formats, profiles are saved alongside the comparison with a _profiles suffix.
         """
         self._ensure_model()
         regime = 'full' if full_spectrum else 'sparse'
@@ -3712,20 +3741,22 @@ class MUSEObservation:
         data = cube[roi] - (background if background.shape[-1] == 1 else background[roi])
         residual = (data - model[roi].to(cube.device)) * self.valid_mask[roi].to(cube.device)
 
-        _, axes = plt.subplots(1, 3, figsize=(18, 6))
+        fig, axes = plt.subplots(1, 3, figsize=(18, 6))
         DisplaySpectralCube(data, title='Data − background', absolute=False, show=False, ax=axes[0], **settings)
         DisplaySpectralCube(model[roi], title='Model', absolute=False, show=False, ax=axes[1], **settings)
         DisplaySpectralCube(residual, title='abs(Residual)', absolute=True, show=False, ax=axes[2], **settings)
         plt.tight_layout()
-        plt.show()
         del data, residual
 
+        profiles = None
         if plot_profiles:
             mask = self.mask_full if full_spectrum else 1.0
-            PlotSourcesProfiles(
+            profiles = PlotSourcesProfiles(
                 (cube - background) * mask, model.to(cube.device) * mask, self.sources.table,
-                radius=16, title=f'Source radial profiles ({regime})',
+                radius=16, title=f'Source radial profiles ({regime})', show=False,
             )
+        self._save_display(filename, pdf, fig, profiles)
+        plt.show()
 
 
     @staticmethod
